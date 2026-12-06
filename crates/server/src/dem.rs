@@ -213,10 +213,18 @@ impl Dem {
     pub fn new(cfg: DemConfig) -> Result<Self> {
         std::fs::create_dir_all(&cfg.cache_dir)
             .with_context(|| format!("création du cache {}", cfg.cache_dir.display()))?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout(cfg.http_timeout)
-            .try_proxy_from_env(!no_proxy_matches(&cfg.base_url))
-            .build();
+        // La config par défaut de ureq 3 lit le proxy depuis l'environnement :
+        // on le désactive explicitement si l'hôte est exclu par NO_PROXY.
+        let proxy = if no_proxy_matches(&cfg.base_url) {
+            None
+        } else {
+            ureq::Proxy::try_from_env()
+        };
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(cfg.http_timeout))
+            .proxy(proxy)
+            .build()
+            .into();
         let n = NonZeroUsize::new(cfg.mem_tiles.max(1)).unwrap();
         Ok(Self {
             cfg,
@@ -333,7 +341,7 @@ impl Dem {
         let resp = match self.agent.get(&url).call() {
             Ok(r) => r,
             // Le bucket renvoie 403/404 pour les tuiles inexistantes (océan).
-            Err(ureq::Error::Status(404 | 403, _)) => {
+            Err(ureq::Error::StatusCode(404 | 403)) => {
                 tracing::info!(tile = %name, "tuile inexistante (mer)");
                 return Ok(None);
             }
@@ -345,7 +353,7 @@ impl Dem {
         let tmp = dir.join(format!("{name}.tif.part"));
         {
             let mut out = File::create(&tmp)?;
-            let mut reader = resp.into_reader();
+            let mut reader = resp.into_body().into_reader();
             let mut buf = vec![0u8; 1 << 16];
             loop {
                 let n = reader.read(&mut buf)?;
@@ -391,7 +399,7 @@ impl Dem {
     }
 }
 
-/// Vrai si l'hôte de `url` est exclu du proxy par NO_PROXY / no_proxy (ureq 2 l'ignore).
+/// Vrai si l'hôte de `url` est exclu du proxy par NO_PROXY / no_proxy.
 fn no_proxy_matches(url: &str) -> bool {
     let host = url
         .split("://")
