@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::dem::{normalize_lon, TileKey, TileSet};
+use crate::dem::{keys_near, normalize_lon, TileKey, TileSet};
 
 /// Rayon terrestre moyen (m).
 pub const EARTH_R: f64 = 6_371_008.8;
@@ -82,16 +82,19 @@ pub fn path_bbox(a: LatLon, b: LatLon) -> (f64, f64, f64, f64) {
     (s - m, w - m, no + m, e + m)
 }
 
-/// Tuiles réellement utiles pour un trajet : celles traversées (échantillonnage ≤ 1 km)
-/// et leurs voisines, pour l'interpolation bilinéaire aux bords de tuile.
+/// Tuiles réellement utiles pour un trajet : celles à moins d'environ 1 km d'un échantillon
+/// (pas de 500 m), ce qui couvre chaque point du profil et ses pixels voisins pour
+/// l'interpolation bilinéaire aux bords de tuile. Un trajet court au milieu d'une tuile n'en
+/// charge qu'une.
 pub fn path_tile_keys(a: LatLon, b: LatLon) -> Vec<TileKey> {
+    const SAMPLE_M: f64 = 500.0;
     let d = distance(a, b);
     let brg = bearing(a, b);
-    let n = ((d / 1000.0).ceil() as usize).max(1);
+    let n = ((d / SAMPLE_M).ceil() as usize).max(1);
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: LatLon| {
-        for k in TileKey::containing(p.lat, p.lon).with_neighbors() {
+        for k in keys_near(p.lat, p.lon) {
             if seen.insert(k) {
                 keys.push(k);
             }
@@ -166,23 +169,78 @@ mod tests {
     }
 
     #[test]
-    fn path_tiles_cover_endpoints() {
+    fn short_path_inside_one_tile_loads_one_tile() {
         let a = LatLon {
-            lat: 44.999,
-            lon: 5.001,
+            lat: 45.5,
+            lon: 5.5,
         };
         let b = LatLon {
-            lat: 45.001,
-            lon: 5.999,
+            lat: 45.52,
+            lon: 5.53,
         };
-        let keys = path_tile_keys(a, b);
-        for p in [a, b] {
-            let k = TileKey::containing(p.lat, p.lon);
-            assert!(keys.contains(&k));
-            assert!(keys.contains(&TileKey {
-                lat: k.lat - 1,
-                lon: k.lon
-            }));
+        assert_eq!(path_tile_keys(a, b), vec![TileKey { lat: 45, lon: 5 }]);
+    }
+
+    #[test]
+    fn path_tiles_cover_every_profile_pixel() {
+        // Chaque point du profil (pas de 50 m) et ses pixels voisins, de part et d'autre
+        // des bords de tuile et de l'antiméridien, doivent être dans l'ensemble chargé.
+        let cases = [
+            (
+                LatLon {
+                    lat: 44.999,
+                    lon: 5.001,
+                },
+                LatLon {
+                    lat: 45.001,
+                    lon: 5.999,
+                },
+            ),
+            (
+                LatLon {
+                    lat: 43.2,
+                    lon: 2.9,
+                },
+                LatLon {
+                    lat: 46.8,
+                    lon: 7.1,
+                },
+            ),
+            (
+                LatLon {
+                    lat: 0.3,
+                    lon: 179.7,
+                },
+                LatLon {
+                    lat: -0.4,
+                    lon: -179.6,
+                },
+            ),
+            (
+                LatLon {
+                    lat: 69.9,
+                    lon: 20.0,
+                },
+                LatLon {
+                    lat: 70.3,
+                    lon: 23.0,
+                },
+            ),
+        ];
+        let px = 2.0 / 1200.0;
+        for (a, b) in cases {
+            let keys = path_tile_keys(a, b);
+            let d = distance(a, b);
+            let brg = bearing(a, b);
+            let n = (d / 50.0).ceil() as usize;
+            for i in 0..=n {
+                let p = destination(a, brg, d * i as f64 / n as f64);
+                let dlon = px / p.lat.to_radians().cos();
+                for (dy, dx) in [(-px, -dlon), (-px, dlon), (px, -dlon), (px, dlon)] {
+                    let k = TileKey::containing(p.lat + dy, p.lon + dx);
+                    assert!(keys.contains(&k), "{a:?}->{b:?} : {k:?} manquante");
+                }
+            }
         }
     }
 }

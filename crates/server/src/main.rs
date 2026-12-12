@@ -224,13 +224,16 @@ async fn serve(args: ServeArgs) -> Result<()> {
         coverage_slots: Arc::new(Semaphore::new(args.coverage_concurrency.max(1))),
         work_slots: Arc::new(Semaphore::new(args.blocking_concurrency.max(1))),
     };
+    // Timeout à l'intérieur de CORS, pour que la réponse d'expiration reste lisible par le
+    // navigateur. 503 plutôt que 408 : un navigateur peut rejouer seul une requête qui reçoit
+    // un 408 sur une connexion réutilisée, ce qui relancerait une couverture de plusieurs minutes.
     let app = router(state)
-        .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
         .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Duration::from_secs(args.request_timeout_s.max(1)),
         ))
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&args.bind)

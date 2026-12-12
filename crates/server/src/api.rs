@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::coverage::{self, CoverageSpec};
-use crate::dem::{Dem, TileKey};
+use crate::dem::{keys_near, Dem};
 use crate::error::AppError;
 use crate::geo::{self, LatLon};
 use crate::radio::{field_strength_dbuvm, rx_power_dbm, ItmInput, LinkBudget};
@@ -234,9 +234,10 @@ async fn elevation_one(
     check_point(p, "point")?;
     let slot = work_slot(&st).await?;
     let dem = st.dem.clone();
+    let max_tiles = st.limits.max_tiles;
     let (z, missing) = blocking(move || {
         let _slot = slot;
-        let ts = dem.tile_set(p.lat - 0.01, p.lon - 0.01, p.lat + 0.01, p.lon + 0.01, 4)?;
+        let ts = dem.tile_set_for_keys(keys_near(p.lat, p.lon), max_tiles)?;
         let missing = ts
             .missing_keys()
             .iter()
@@ -285,12 +286,9 @@ async fn elevation_many(
     let max_tiles = st.limits.max_tiles;
     let (out, missing) = blocking(move || {
         let _slot = slot;
-        // Tuiles des points et de leurs voisines, pas le rectangle englobant : deux points
-        // éloignés ou de part et d'autre de l'antiméridien ne chargent plus la planète.
-        let keys = b
-            .points
-            .iter()
-            .flat_map(|p| TileKey::containing(p.lat, p.lon).with_neighbors());
+        // Tuiles autour de chaque point, pas le rectangle englobant : deux points éloignés
+        // ou de part et d'autre de l'antiméridien ne chargent plus la planète.
+        let keys = b.points.iter().flat_map(|p| keys_near(p.lat, p.lon));
         let ts = dem.tile_set_for_keys(keys, max_tiles)?;
         let out = b
             .points
