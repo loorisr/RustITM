@@ -85,7 +85,7 @@ cargo build --release
 | `PROFILE_STEP_M` | `92.66` (3″) | Point-to-point profile step |
 | `COVERAGE_CONCURRENCY` | `2` | Simultaneous coverage jobs (beyond that: HTTP 503) |
 | `BLOCKING_CONCURRENCY` | `32` | Simultaneous blocking p2p/elevation jobs |
-| `REQUEST_TIMEOUT_S` | `600` | HTTP request timeout (coverage computation included) |
+| `REQUEST_TIMEOUT_S` | `600` | HTTP request timeout, coverage computation included (beyond that: HTTP 503, and the job is cancelled) |
 | `RUST_LOG` | `info` | Log level |
 
 Local tiles are looked up as both `DIR/<name>.tif` and `DIR/<name>/<name>.tif` (the AWS bucket layout), using the official name, e.g. `Copernicus_DSM_COG_30_N45_00_E005_00_DEM`. A tile that doesn't exist in the Copernicus dataset (open ocean) is treated as 0 m. This is remembered with a `.missing` file in the cache, so the tile isn't requested again; only a 404 (or a 403 explicitly carrying S3's `NoSuchKey`) creates it, never a generic proxy/WAF 403. `HTTPS_PROXY` and `NO_PROXY` are honoured.

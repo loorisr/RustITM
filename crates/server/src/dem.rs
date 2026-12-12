@@ -31,8 +31,9 @@ pub struct TileKey {
 
 impl TileKey {
     pub fn containing(lat: f64, lon: f64) -> Self {
-        let lon = lon.rem_euclid(360.0);
-        let mut lon_i = lon.floor() as i32;
+        // Arithmétique entière : `rem_euclid` en flottant arrondit −1e-20 à 360,0 (tuile E000
+        // au lieu de W001). `as i64` sature pour les valeurs énormes et vaut 0 pour NaN.
+        let mut lon_i = (lon.floor() as i64).rem_euclid(360) as i32;
         if lon_i >= 180 {
             lon_i -= 360;
         }
@@ -53,27 +54,6 @@ impl TileKey {
             ew,
             self.lon.abs()
         )
-    }
-
-    /// Cette tuile et ses huit voisines (bornes du globe comprises).
-    pub fn with_neighbors(self) -> impl Iterator<Item = TileKey> {
-        let mut out = Vec::with_capacity(9);
-        for dlat in -1..=1 {
-            let lat = self.lat + dlat;
-            if !(-90..=89).contains(&lat) {
-                continue;
-            }
-            for dlon in -1..=1 {
-                let mut lon = self.lon + dlon;
-                if lon >= 180 {
-                    lon -= 360;
-                } else if lon < -180 {
-                    lon += 360;
-                }
-                out.push(TileKey { lat, lon });
-            }
-        }
-        out.into_iter()
     }
 }
 
@@ -317,21 +297,24 @@ impl Dem {
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        let loaded = {
+        let result = (|| {
             let _g = key_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = lock(&self.cache).get(&key) {
                 return Ok(t.clone());
             }
             let loaded = self.load(key)?;
             lock(&self.cache).put(key, loaded.clone());
-            loaded
-        };
-        // Nettoyage opportuniste : ne retire le verrou que si personne d'autre ne l'utilise.
+            Ok(loaded)
+        })();
+        // Nettoyage (succès, erreur ou tuile chargée entre-temps) : ne retire le verrou que si
+        // personne d'autre ne le détient (une référence dans la table, une ici).
         let mut m = lock(&self.key_locks);
-        if Arc::strong_count(&key_lock) == 2 {
+        if Arc::strong_count(&key_lock) == 2
+            && m.get(&key).is_some_and(|l| Arc::ptr_eq(l, &key_lock))
+        {
             m.remove(&key);
         }
-        Ok(loaded)
+        result
     }
 
     fn load(&self, key: TileKey) -> Result<Option<Arc<Tile>>, DemError> {
@@ -346,8 +329,9 @@ impl Dem {
                 }
                 Err(e) => {
                     let message = format!("{e:#}");
-                    if self.is_cache_path(&p) {
-                        // Tuile de cache corrompue : on la supprime pour la retélécharger.
+                    if self.cfg.download && self.is_cache_path(&p) {
+                        // Tuile de cache corrompue : on la supprime pour la retélécharger (sans
+                        // téléchargement, on la garde et on signale l'erreur).
                         tracing::warn!(
                             tile = %key.name(),
                             path = %p.display(),
@@ -371,13 +355,7 @@ impl Dem {
             return Ok(None);
         }
         match self.download(key)? {
-            Some(path) => {
-                let t = read_geotiff(&path).map_err(|e| DemError::Decode {
-                    path: path.clone(),
-                    message: format!("{e:#}"),
-                })?;
-                Ok(Some(Arc::new(t)))
-            }
+            Some(t) => Ok(Some(Arc::new(t))),
             None => {
                 let _ = File::create(self.missing_marker(key));
                 Ok(None)
@@ -414,7 +392,9 @@ impl Dem {
         }
     }
 
-    fn download(&self, key: TileKey) -> Result<Option<PathBuf>, DemError> {
+    /// Télécharge, valide (décodage complet) et met en cache une tuile. Renvoie la tuile
+    /// décodée pour éviter de la relire ; `None` si elle n'existe pas (mer).
+    fn download(&self, key: TileKey) -> Result<Option<Tile>, DemError> {
         let name = key.name();
         let url = format!(
             "{}/{name}/{name}.tif",
@@ -507,18 +487,21 @@ impl Dem {
         }
         // Valide le fichier avant de l'exposer au cache : un portail captif qui renvoie
         // une page HTML en 200 ne doit pas bloquer la zone jusqu'à intervention manuelle.
-        if let Err(e) = read_geotiff(&tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(DemError::Decode {
-                path: tmp,
-                message: format!("téléchargement invalide : {e:#}"),
-            });
-        }
+        let tile = match read_geotiff(&tmp) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(DemError::Decode {
+                    path: tmp,
+                    message: format!("téléchargement invalide : {e:#}"),
+                });
+            }
+        };
         std::fs::rename(&tmp, &dest).map_err(|e| DemError::Io {
             path: dest.clone(),
             message: e.to_string(),
         })?;
-        Ok(Some(dest))
+        Ok(Some(tile))
     }
 
     /// Charge (en parallèle) toutes les tuiles couvrant une emprise et renvoie un instantané
@@ -599,6 +582,17 @@ pub fn bbox_key_count(south: f64, west: f64, north: f64, east: f64) -> usize {
     // 180° et −180° désignent la même tuile.
     let n_lon = ((lon_b as i64 - lon_a as i64 + 1).max(0) as usize).min(360);
     n_lat.saturating_mul(n_lon)
+}
+
+/// Tuiles utiles pour lire l'altitude dans un rayon d'environ 1 km autour d'un point,
+/// interpolation aux bords de tuile comprise : une seule en général, quelques-unes près d'un
+/// bord. Contrairement aux huit voisines systématiques, cela évite de télécharger des tuiles
+/// qui ne servent pas.
+pub fn keys_near(lat: f64, lon: f64) -> Vec<TileKey> {
+    const MARGIN_DEG: f64 = 0.01;
+    let coslat = lat.to_radians().cos().max(0.01);
+    let dlon = (MARGIN_DEG / coslat).min(1.0);
+    keys_for_bbox(lat - MARGIN_DEG, lon - dlon, lat + MARGIN_DEG, lon + dlon)
 }
 
 pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKey> {
@@ -731,14 +725,15 @@ mod tests {
     }
 
     #[test]
-    fn neighbors_wrap() {
-        let keys: Vec<_> = TileKey { lat: 0, lon: 179 }.with_neighbors().collect();
-        assert!(keys.contains(&TileKey { lat: 0, lon: -180 }));
-        let keys: Vec<_> = TileKey { lat: 0, lon: -180 }.with_neighbors().collect();
-        assert!(keys.contains(&TileKey { lat: 0, lon: 179 }));
-        assert!(TileKey { lat: 89, lon: 0 }
-            .with_neighbors()
-            .all(|k| k.lat <= 89));
+    fn keys_near_wraps_and_stays_local() {
+        assert_eq!(keys_near(45.5, 5.5), vec![TileKey { lat: 45, lon: 5 }]);
+        let k = keys_near(0.5, 179.999);
+        assert!(k.contains(&TileKey { lat: 0, lon: 179 }));
+        assert!(k.contains(&TileKey { lat: 0, lon: -180 }));
+        let k = keys_near(0.5, -179.999);
+        assert!(k.contains(&TileKey { lat: 0, lon: 179 }));
+        assert!(keys_near(89.999, 0.0).iter().all(|k| k.lat <= 89));
+        assert_eq!(TileKey::containing(0.0, -1e-20).lon, -1);
     }
 
     #[test]
