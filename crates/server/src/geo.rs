@@ -1,6 +1,8 @@
 //! Géométrie sphérique (grand cercle) et extraction de profils de terrain.
 
-use crate::dem::{normalize_lon, TileSet};
+use std::collections::HashSet;
+
+use crate::dem::{normalize_lon, TileKey, TileSet};
 
 /// Rayon terrestre moyen (m).
 pub const EARTH_R: f64 = 6_371_008.8;
@@ -80,6 +82,29 @@ pub fn path_bbox(a: LatLon, b: LatLon) -> (f64, f64, f64, f64) {
     (s - m, w - m, no + m, e + m)
 }
 
+/// Tuiles réellement utiles pour un trajet : celles traversées (échantillonnage ≤ 1 km)
+/// et leurs voisines, pour l'interpolation bilinéaire aux bords de tuile.
+pub fn path_tile_keys(a: LatLon, b: LatLon) -> Vec<TileKey> {
+    let d = distance(a, b);
+    let brg = bearing(a, b);
+    let n = ((d / 1000.0).ceil() as usize).max(1);
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: LatLon| {
+        for k in TileKey::containing(p.lat, p.lon).with_neighbors() {
+            if seen.insert(k) {
+                keys.push(k);
+            }
+        }
+    };
+    push(a);
+    for i in 1..n {
+        push(destination(a, brg, d * i as f64 / n as f64));
+    }
+    push(b);
+    keys
+}
+
 /// Profil le long d'une radiale : `n + 1` altitudes espacées de `step` à partir de `a`.
 pub fn radial_profile(tiles: &TileSet, a: LatLon, brg: f64, step: f64, n: usize) -> Vec<f64> {
     (0..=n)
@@ -123,5 +148,41 @@ mod tests {
         assert!((d - 392_000.0).abs() < 3_000.0, "{d}");
         let back = destination(paris, bearing(paris, lyon), d);
         assert!((back.lat - lyon.lat).abs() < 1e-6 && (back.lon - lyon.lon).abs() < 1e-6);
+    }
+
+    #[test]
+    fn long_path_uses_few_tiles() {
+        let a = LatLon {
+            lat: 43.0,
+            lon: 2.0,
+        };
+        for brg_deg in [30.0_f64, 45.0, 60.0] {
+            let b = destination(a, brg_deg.to_radians(), 1_000_000.0);
+            let keys = path_tile_keys(a, b);
+            // Le rectangle englobant en demandait 65 à 81 ; le trajet et ses voisines,
+            // moins de 64 (limite par défaut).
+            assert!(keys.len() <= 64, "{brg_deg}° : {} tuiles", keys.len());
+        }
+    }
+
+    #[test]
+    fn path_tiles_cover_endpoints() {
+        let a = LatLon {
+            lat: 44.999,
+            lon: 5.001,
+        };
+        let b = LatLon {
+            lat: 45.001,
+            lon: 5.999,
+        };
+        let keys = path_tile_keys(a, b);
+        for p in [a, b] {
+            let k = TileKey::containing(p.lat, p.lon);
+            assert!(keys.contains(&k));
+            assert!(keys.contains(&TileKey {
+                lat: k.lat - 1,
+                lon: k.lon
+            }));
+        }
     }
 }

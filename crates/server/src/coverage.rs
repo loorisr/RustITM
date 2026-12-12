@@ -12,6 +12,7 @@
 //!   (azimut, distance).
 
 use std::f64::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -87,6 +88,9 @@ pub enum Interp {
 
 /// 3 secondes d'arc en mètres (pas en latitude de GLO-90).
 pub const ARCSEC3_M: f64 = EARTH_R * std::f64::consts::PI / 180.0 / 1200.0;
+
+/// Facteur d'aperçu maximal (`downsample`).
+pub const MAX_DOWNSAMPLE: u32 = 8;
 
 /// Taille de pixel GLO-90 (degrés lat, degrés lon) : 3" en latitude ; en longitude 3" sous 50°
 /// puis 4,5", 6", 9", 15", 30" vers les pôles (tuiles de 1200, 800, 600, 400, 240, 120 colonnes).
@@ -193,6 +197,9 @@ pub struct CoverageStats {
     pub itm_errors: u64,
     pub width: usize,
     pub height: usize,
+    /// Tuiles absentes (mer ou téléchargement désactivé) ; vide si tout est présent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_tiles: Vec<String>,
     pub elapsed_ms: u128,
 }
 
@@ -221,13 +228,22 @@ fn polar_pos(
 
 /// Calcule l'affaiblissement de base (dB) sur la grille.
 pub fn compute(tiles: &TileSet, spec: &CoverageSpec) -> (Grid, CoverageStats) {
+    compute_cancellable(tiles, spec, &AtomicBool::new(false))
+}
+
+/// Comme `compute`, mais s'arrête au prochain début de radiale si `cancel` est levé.
+pub fn compute_cancellable(
+    tiles: &TileSet,
+    spec: &CoverageSpec,
+    cancel: &AtomicBool,
+) -> (Grid, CoverageStats) {
     let t0 = Instant::now();
     let g = grid_geometry(spec.tx, spec.radius_m, spec.downsample, spec.max_radials);
     // Au moins 2 pas : ITM n'est appelé qu'à partir du pas 2.
     let n_steps = ((spec.radius_m / g.step_m).ceil() as usize).max(2);
     let (data, itm_calls, itm_errors) = match spec.interp {
-        Interp::Nearest => compute_nearest(tiles, spec, &g, n_steps),
-        Interp::Bilinear => compute_bilinear(tiles, spec, &g, n_steps),
+        Interp::Nearest => compute_nearest(tiles, spec, &g, n_steps, cancel),
+        Interp::Bilinear => compute_bilinear(tiles, spec, &g, n_steps, cancel),
     };
     let stats = CoverageStats {
         radials: g.n_radials,
@@ -240,6 +256,7 @@ pub fn compute(tiles: &TileSet, spec: &CoverageSpec) -> (Grid, CoverageStats) {
         itm_errors,
         width: g.width,
         height: g.height,
+        missing_tiles: tiles.missing_keys().iter().map(|k| k.name()).collect(),
         elapsed_ms: t0.elapsed().as_millis(),
     };
     (
@@ -265,6 +282,7 @@ fn compute_nearest(
     spec: &CoverageSpec,
     g: &GridGeom,
     n_steps: usize,
+    cancel: &AtomicBool,
 ) -> (Vec<f32>, u64, u64) {
     let (w, h) = (g.width, g.height);
     let (step, n_rad) = (g.step_m, g.n_radials);
@@ -302,6 +320,9 @@ fn compute_nearest(
     let radials: Vec<(Vec<f32>, u64, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
+            if cancel.load(Ordering::Relaxed) {
+                return (Vec::new(), 0, 0);
+            }
             let need = &needed[j * nk..(j + 1) * nk];
             let Some(k_max) = need.iter().rposition(|&b| b) else {
                 return (Vec::new(), 0, 0);
@@ -333,7 +354,9 @@ fn compute_nearest(
         .for_each(|(cell, &key)| {
             if key != OUTSIDE {
                 let (j, k) = (key as usize / nk, key as usize % nk);
-                *cell = radials[j].0[k];
+                if let Some(v) = radials[j].0.get(k) {
+                    *cell = *v;
+                }
             }
         });
     (data, itm_calls, itm_errors)
@@ -346,6 +369,7 @@ fn compute_bilinear(
     spec: &CoverageSpec,
     g: &GridGeom,
     n_steps: usize,
+    cancel: &AtomicBool,
 ) -> (Vec<f32>, u64, u64) {
     let (step, n_rad) = (g.step_m, g.n_radials);
 
@@ -353,6 +377,9 @@ fn compute_bilinear(
     let radials: Vec<(Vec<f32>, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
+            if cancel.load(Ordering::Relaxed) {
+                return (vec![f32::NAN; n_steps + 1], 0);
+            }
             let brg = TAU * j as f64 / n_rad as f64;
             let elev = radial_profile(tiles, spec.tx, brg, step, n_steps);
             let mut out = vec![f32::NAN; n_steps + 1];

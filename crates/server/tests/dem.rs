@@ -7,10 +7,10 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use itm_server::dem::{Dem, DemConfig, TileKey};
+use itm_server::dem::{Dem, DemConfig, DemError, TileKey};
 
 mod common;
-use common::{terrain, write_tile};
+use common::{terrain, write_tile, write_tile_uniform};
 
 fn cfg(local: Option<PathBuf>, cache: &Path, download: bool, base_url: &str) -> DemConfig {
     DemConfig {
@@ -20,6 +20,7 @@ fn cfg(local: Option<PathBuf>, cache: &Path, download: bool, base_url: &str) -> 
         base_url: base_url.into(),
         mem_tiles: 8,
         http_timeout: std::time::Duration::from_secs(10),
+        io_threads: 2,
     }
 }
 
@@ -56,6 +57,24 @@ fn roundtrip_own_writer() {
     // Tuile absente sans téléchargement : mer (0 m)
     let ts = dem.tile_set(43.5, 5.5, 43.6, 5.6, 4).unwrap();
     assert_eq!(ts.elevation(43.55, 5.55), 0.0);
+}
+
+#[test]
+fn south_edge_uses_neighbour_tile() {
+    // N45 : 100 m ; N44 : 0 m. La ligne de centres 45,0 appartient à N44 (première ligne),
+    // pas à N45 (qui va de 45+1/1200 à 46,0).
+    let tmp = tempfile::tempdir().unwrap();
+    write_tile_uniform(tmp.path(), 45, 5, 1200, 100.0);
+    write_tile_uniform(tmp.path(), 44, 5, 1200, 0.0);
+    let cache = tempfile::tempdir().unwrap();
+    let dem = Dem::new(cfg(Some(tmp.path().into()), cache.path(), false, "")).unwrap();
+    let ts = dem.tile_set(44.0, 5.0, 45.0, 5.5, 4).unwrap();
+    let z = |la: f64| ts.elevation(la, 5.5);
+    assert!(z(44.99999).abs() < 1e-6, "{}", z(44.99999));
+    assert!(z(45.0).abs() < 1e-6, "{}", z(45.0));
+    assert!((z(45.0002) - 24.0).abs() < 0.1, "{}", z(45.0002));
+    assert!((z(45.0004) - 48.0).abs() < 0.1, "{}", z(45.0004));
+    assert!((z(45.0008) - 96.0).abs() < 0.1, "{}", z(45.0008));
 }
 
 #[test]
@@ -106,10 +125,12 @@ fn serve(root: PathBuf) -> String {
                     s.write_all(&b).unwrap();
                 }
                 Err(_) => {
-                    // Comme S3 : 403 pour une clé inexistante
+                    // Comme S3 : 404 NoSuchKey pour une clé inexistante
+                    let body = "<Error><Code>NoSuchKey</Code></Error>";
                     write!(
                         s,
-                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                     .unwrap();
                 }
@@ -155,4 +176,83 @@ fn download_and_cache() {
     // Nouvelle instance sans téléchargement : lit depuis le cache disque
     let dem2 = Dem::new(cfg(None, cache.path(), false, "http://invalid")).unwrap();
     assert!(dem2.tile(TileKey { lat: 45, lon: 5 }).unwrap().is_some());
+}
+
+/// Mini serveur HTTP qui renvoie toujours 403, comme un proxy ou un WAF.
+fn serve_forbidden() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) <= 2 {
+                    break;
+                }
+            }
+            let body = "<html><body>Forbidden</body></html>";
+            write!(
+                s,
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn invalid_download_is_not_kept() {
+    // Un portail captif qui répond 200 avec du HTML ne doit pas empoisonner le cache.
+    let bucket = tempfile::tempdir().unwrap();
+    let key = TileKey { lat: 45, lon: 5 };
+    let name = key.name();
+    let dir = bucket.path().join(&name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.tif")),
+        b"<html>captive portal</html>",
+    )
+    .unwrap();
+    let url = serve(bucket.path().into());
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    let cache = tempfile::tempdir().unwrap();
+    let dem = Dem::new(cfg(None, cache.path(), true, &url)).unwrap();
+    let err = dem.tile(key).unwrap_err();
+    assert!(matches!(err, DemError::Decode { .. }), "{err}");
+    assert!(
+        !cache
+            .path()
+            .join(&name)
+            .join(format!("{name}.tif"))
+            .exists(),
+        "le fichier invalide ne doit pas être renommé en .tif"
+    );
+}
+
+#[test]
+fn forbidden_is_not_memorised_as_sea() {
+    let url = serve_forbidden();
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    let cache = tempfile::tempdir().unwrap();
+    let dem = Dem::new(cfg(None, cache.path(), true, &url)).unwrap();
+    let key = TileKey { lat: 45, lon: 5 };
+    assert!(
+        dem.tile(key).is_err(),
+        "un 403 de proxy doit être une erreur"
+    );
+    assert!(
+        !cache
+            .path()
+            .join(format!("{}.missing", key.name()))
+            .exists(),
+        "un 403 de proxy ne doit pas créer de marqueur .missing"
+    );
 }

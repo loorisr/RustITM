@@ -10,11 +10,12 @@ use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use itm_server::api::{router, AppState, Limits};
-use itm_server::dem::{keys_for_bbox, Dem, DemConfig, DiskStatus};
+use itm_server::dem::{bbox_key_count, keys_for_bbox, Dem, DemConfig, DiskStatus};
 
 /// API de propagation radio ITM avec le MNE Copernicus GLO-90.
 /// Sans sous-commande, lance le serveur. Chaque option peut aussi être fournie par variable d'environnement.
@@ -62,6 +63,10 @@ struct DemArgs {
     /// Nombre de tuiles gardées en mémoire (~5,8 Mo chacune)
     #[arg(long, env = "DEM_MEM_TILES", default_value_t = 64)]
     dem_mem_tiles: usize,
+
+    /// Threads dédiés aux E/S MNE (téléchargements et décodages)
+    #[arg(long, env = "DEM_IO_THREADS", default_value_t = 4)]
+    dem_io_threads: usize,
 }
 
 impl DemArgs {
@@ -73,6 +78,7 @@ impl DemArgs {
             base_url: self.dem_base_url.clone(),
             mem_tiles: self.dem_mem_tiles,
             http_timeout: Duration::from_secs(120),
+            io_threads: self.dem_io_threads,
         })
     }
 }
@@ -102,6 +108,14 @@ struct ServeArgs {
     #[arg(long, env = "MAX_TILES", default_value_t = 64)]
     max_tiles: usize,
 
+    /// Nombre max de radiales par couverture
+    #[arg(long, env = "MAX_RADIALS", default_value_t = 7200)]
+    max_radials: usize,
+
+    /// Nombre max de points pour /v1/elevation
+    #[arg(long, env = "MAX_ELEVATION_POINTS", default_value_t = 10_000)]
+    max_elevation_points: usize,
+
     /// Pas d'échantillonnage du profil en point à point (m) ; défaut : 3" GLO-90 (≈ 92,7 m)
     #[arg(long, env = "PROFILE_STEP_M", default_value_t = itm_server::coverage::ARCSEC3_M)]
     profile_step_m: f64,
@@ -109,6 +123,14 @@ struct ServeArgs {
     /// Calculs de couverture simultanés
     #[arg(long, env = "COVERAGE_CONCURRENCY", default_value_t = 2)]
     coverage_concurrency: usize,
+
+    /// Travaux bloquants simultanés (p2p et altitude)
+    #[arg(long, env = "BLOCKING_CONCURRENCY", default_value_t = 32)]
+    blocking_concurrency: usize,
+
+    /// Délai maximal d'une requête HTTP (s)
+    #[arg(long, env = "REQUEST_TIMEOUT_S", default_value_t = 600)]
+    request_timeout_s: u64,
 }
 
 #[derive(Args, Debug)]
@@ -192,17 +214,23 @@ async fn serve(args: ServeArgs) -> Result<()> {
         max_radius_km: args.max_radius_km,
         max_grid_side: args.max_grid_side,
         max_tiles: args.max_tiles,
+        max_radials: args.max_radials,
+        max_elevation_points: args.max_elevation_points,
         profile_step_m: args.profile_step_m,
-        ..Default::default()
     };
     let state = AppState {
         dem: Arc::new(dem),
         limits: Arc::new(limits),
         coverage_slots: Arc::new(Semaphore::new(args.coverage_concurrency.max(1))),
+        work_slots: Arc::new(Semaphore::new(args.blocking_concurrency.max(1))),
     };
     let app = router(state)
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(args.request_timeout_s.max(1)),
+        ))
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&args.bind)
@@ -256,14 +284,21 @@ fn prefetch(args: PrefetchArgs) -> Result<()> {
     if !(s < n && w < e && (-90.0..=90.0).contains(&s) && (-90.0..=90.0).contains(&n)) {
         bail!("emprise invalide : sud < nord et ouest < est attendus");
     }
-    let keys = keys_for_bbox(s, w, n, e);
-    if keys.len() > args.max_tiles {
+    if !(s.is_finite() && w.is_finite() && n.is_finite() && e.is_finite()) {
+        bail!("emprise invalide : coordonnées non finies");
+    }
+    if e - w > 360.0 {
+        bail!("emprise invalide : {:.1}° de longitude (max 360°)", e - w);
+    }
+    let count = bbox_key_count(s, w, n, e);
+    if count > args.max_tiles {
         bail!(
             "{} tuiles demandées (max {} ; voir --max-tiles)",
-            keys.len(),
+            count,
             args.max_tiles
         );
     }
+    let keys = keys_for_bbox(s, w, n, e);
     let dem = args.dem.build()?;
     println!(
         "{} tuiles à vérifier dans {:.3},{:.3},{:.3},{:.3}",
@@ -279,7 +314,7 @@ fn prefetch(args: PrefetchArgs) -> Result<()> {
         .build()?;
     let done = std::sync::atomic::AtomicUsize::new(0);
     let total = keys.len();
-    let results: Vec<(String, Result<DiskStatus>)> = pool.install(|| {
+    let results: Vec<(String, Result<DiskStatus, _>)> = pool.install(|| {
         use rayon::prelude::*;
         keys.par_iter()
             .with_max_len(1)

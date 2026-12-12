@@ -3,6 +3,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::dem::DemError;
+
 #[derive(Debug)]
 pub struct AppError {
     pub status: StatusCode,
@@ -44,18 +46,31 @@ impl From<itm::ItmError> for AppError {
     }
 }
 
+impl From<DemError> for AppError {
+    fn from(e: DemError) -> Self {
+        match &e {
+            DemError::TooManyTiles { .. } => Self::bad_request(e.to_string()),
+            DemError::Download { .. } => {
+                tracing::error!(error = %e, "accès MNE");
+                Self {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("accès MNE : {e}"),
+                    itm_code: None,
+                }
+            }
+            DemError::Decode { .. } | DemError::Io { .. } => {
+                tracing::error!(error = %e, "données MNE");
+                Self::internal(format!("MNE : {e}"))
+            }
+        }
+    }
+}
+
 impl From<anyhow::Error> for AppError {
     fn from(e: anyhow::Error) -> Self {
         let msg = format!("{e:#}");
-        if msg.contains("zone trop grande") {
-            return Self::bad_request(msg);
-        }
         tracing::error!(error = %msg, "erreur interne");
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            message: format!("accès MNE : {msg}"),
-            itm_code: None,
-        }
+        Self::internal(msg)
     }
 }
 

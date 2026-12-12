@@ -2,7 +2,7 @@
 
 use std::f64::consts::TAU;
 
-use itm_server::coverage::{compute, CoverageSpec, Interp, ARCSEC3_M};
+use itm_server::coverage::{compute, compute_cancellable, CoverageSpec, Interp, ARCSEC3_M};
 use itm_server::dem::{Dem, DemConfig};
 use itm_server::geo::{bearing, circle_bbox, distance, radial_profile, LatLon};
 
@@ -78,6 +78,17 @@ fn fast_mode_close_to_exact() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn cancelled_compute_stops_early() {
+    with_tiles(|ts| {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let (grid, stats) = compute_cancellable(ts, &spec(Interp::Nearest), &cancel);
+        assert_eq!(grid.data.len(), grid.width * grid.height);
+        assert_eq!(stats.itm_calls, 0);
+        assert!(grid.data.iter().all(|v| !v.is_finite()));
     });
 }
 
