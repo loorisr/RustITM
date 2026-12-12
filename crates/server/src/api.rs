@@ -1,5 +1,6 @@
 //! Routes HTTP.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -10,14 +11,17 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::coverage::{self, CoverageSpec};
-use crate::dem::Dem;
+use crate::dem::{Dem, TileKey};
 use crate::error::AppError;
 use crate::geo::{self, LatLon};
 use crate::radio::{field_strength_dbuvm, rx_power_dbm, ItmInput, LinkBudget};
 use crate::raster_out;
+
+/// Limite du format JSON, qui matérialise toute la grille en mémoire.
+pub const MAX_JSON_PIXELS: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -49,6 +53,8 @@ pub struct AppState {
     pub dem: Arc<Dem>,
     pub limits: Arc<Limits>,
     pub coverage_slots: Arc<Semaphore>,
+    /// Limite les p2p et altitudes bloquants (spawn_blocking).
+    pub work_slots: Arc<Semaphore>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -87,7 +93,7 @@ async fn info(State(st): State<AppState>) -> Json<serde_json::Value> {
             "max_grid_side": l.max_grid_side,
             "max_tiles": l.max_tiles,
             "profile_step_m": l.profile_step_m,
-            "max_downsample": 8,
+            "max_downsample": coverage::MAX_DOWNSAMPLE,
             "max_radials": l.max_radials,
         },
         "grid": {
@@ -182,6 +188,15 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| AppError::internal(format!("tâche interrompue : {e}")))?
 }
 
+/// Jeton du pool de travaux bloquants (p2p, altitude), détenu par la tâche elle-même.
+async fn work_slot(st: &AppState) -> Result<OwnedSemaphorePermit, AppError> {
+    st.work_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::unavailable("serveur en cours d'arrêt"))
+}
+
 fn check_point(p: LatLon, what: &str) -> Result<(), AppError> {
     if !(-90.0..=90.0).contains(&p.lat)
         || !(-180.0..=180.0).contains(&p.lon)
@@ -217,14 +232,21 @@ async fn elevation_one(
         lon: q.lon,
     };
     check_point(p, "point")?;
+    let slot = work_slot(&st).await?;
     let dem = st.dem.clone();
-    let z = blocking(move || {
+    let (z, missing) = blocking(move || {
+        let _slot = slot;
         let ts = dem.tile_set(p.lat - 0.01, p.lon - 0.01, p.lat + 0.01, p.lon + 0.01, 4)?;
-        Ok(ts.elevation(p.lat, p.lon))
+        let missing = ts
+            .missing_keys()
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>();
+        Ok((ts.elevation(p.lat, p.lon), missing))
     })
     .await?;
     Ok(Json(
-        json!({ "lat": p.lat, "lon": p.lon, "elevation_m": z }),
+        json!({ "lat": p.lat, "lon": p.lon, "elevation_m": z, "missing_tiles": missing }),
     ))
 }
 
@@ -258,21 +280,32 @@ async fn elevation_many(
             "point",
         )?;
     }
+    let slot = work_slot(&st).await?;
     let dem = st.dem.clone();
     let max_tiles = st.limits.max_tiles;
-    let out = blocking(move || {
-        let s = b.points.iter().map(|p| p.lat).fold(f64::MAX, f64::min) - 0.01;
-        let n = b.points.iter().map(|p| p.lat).fold(f64::MIN, f64::max) + 0.01;
-        let w = b.points.iter().map(|p| p.lon).fold(f64::MAX, f64::min) - 0.01;
-        let e = b.points.iter().map(|p| p.lon).fold(f64::MIN, f64::max) + 0.01;
-        let ts = dem.tile_set(s, w, n, e, max_tiles)?;
-        Ok(b.points
+    let (out, missing) = blocking(move || {
+        let _slot = slot;
+        // Tuiles des points et de leurs voisines, pas le rectangle englobant : deux points
+        // éloignés ou de part et d'autre de l'antiméridien ne chargent plus la planète.
+        let keys = b
+            .points
+            .iter()
+            .flat_map(|p| TileKey::containing(p.lat, p.lon).with_neighbors());
+        let ts = dem.tile_set_for_keys(keys, max_tiles)?;
+        let out = b
+            .points
             .iter()
             .map(|p| json!({"lat": p.lat, "lon": p.lon, "elevation_m": ts.elevation(p.lat, p.lon)}))
-            .collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let missing = ts
+            .missing_keys()
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>();
+        Ok((out, missing))
     })
     .await?;
-    Ok(Json(json!({ "results": out })))
+    Ok(Json(json!({ "results": out, "missing_tiles": missing })))
 }
 
 // ---------- Point à point ----------
@@ -319,6 +352,9 @@ struct P2pResponse {
     intermediate: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<ProfileOut>,
+    /// Tuiles MNE absentes (mer ou téléchargement désactivé), donc lues à 0 m.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_tiles: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -364,12 +400,13 @@ async fn p2p(
         .profile_step_m
         .unwrap_or(st.limits.profile_step_m)
         .clamp(10.0, 1000.0);
+    let slot = work_slot(&st).await?;
     let dem = st.dem.clone();
     let max_tiles = st.limits.max_tiles;
 
     let resp = blocking(move || {
-        let (s, w, n, e) = geo::path_bbox(a, b);
-        let ts = dem.tile_set(s, w, n, e, max_tiles)?;
+        let _slot = slot;
+        let ts = dem.tile_set_for_keys(geo::path_tile_keys(a, b), max_tiles)?;
         let (elev, real_step, dist) = geo::path_profile(&ts, a, b, step);
         let r = itm::p2p(&params, &elev, real_step)?;
         let iv = r.intermediate;
@@ -410,6 +447,7 @@ async fn p2p(
                 step_m: real_step,
                 elevations_m: elev,
             }),
+            missing_tiles: ts.missing_keys().iter().map(|k| k.name()).collect(),
         })
     })
     .await?;
@@ -500,6 +538,15 @@ impl FastOpt {
     }
 }
 
+/// Lève le drapeau d'annulation si le client abandonne la requête.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 async fn coverage_handler(
     State(st): State<AppState>,
     Json(req): Json<CoverageRequest>,
@@ -516,16 +563,24 @@ async fn coverage_handler(
             lim.max_radius_km
         )));
     }
-    if !(1..=8).contains(&req.downsample) {
-        return Err(AppError::bad_request(
-            "downsample doit être entre 1 (natif GLO-90) et 8",
-        ));
+    if !(1..=coverage::MAX_DOWNSAMPLE).contains(&req.downsample) {
+        return Err(AppError::bad_request(format!(
+            "downsample doit être entre 1 (natif GLO-90) et {}",
+            coverage::MAX_DOWNSAMPLE
+        )));
     }
     let g = coverage::grid_geometry(tx, req.radius_km * 1000.0, req.downsample, lim.max_radials);
     if g.width.max(g.height) > lim.max_grid_side {
         return Err(AppError::bad_request(format!(
             "grille trop grande ({}x{}, max {2}x{2}) : réduire radius_km ou utiliser downsample",
             g.width, g.height, lim.max_grid_side
+        )));
+    }
+    if req.format == Format::Json && g.width.saturating_mul(g.height) > MAX_JSON_PIXELS {
+        return Err(AppError::bad_request(format!(
+            "format json limité à {MAX_JSON_PIXELS} pixels (grille {}x{}) : réduire radius_km, \
+             utiliser downsample ou un autre format",
+            g.width, g.height
         )));
     }
     if req.output != Quantity::PathLoss && req.budget.eirp_dbm.is_none() {
@@ -540,14 +595,34 @@ async fn coverage_handler(
             "fast doit être un booléen ou un entier entre 0 et 100000",
         ));
     }
+    let (unit, weak, strong) = match req.output {
+        Quantity::PathLoss => ("dB", 180.0, 80.0),
+        Quantity::RxPower => ("dBm", -120.0, -40.0),
+        Quantity::FieldStrength => ("dBuV/m", 20.0, 100.0),
+    };
+    let weak = req.color_weak.unwrap_or(weak);
+    let strong = req.color_strong.unwrap_or(strong);
+    if req.format == Format::Png && (!weak.is_finite() || !strong.is_finite() || weak == strong) {
+        return Err(AppError::bad_request(
+            "color_weak et color_strong doivent être finis et différents",
+        ));
+    }
 
-    let _permit = st.coverage_slots.clone().try_acquire_owned().map_err(|_| {
+    let permit = st.coverage_slots.clone().try_acquire_owned().map_err(|_| {
         AppError::unavailable("trop de calculs de couverture en cours, réessayer plus tard")
     })?;
+    // Si le client se déconnecte, le futur du handler est abandonné : ce garde annule le
+    // calcul bloquant au lieu de le laisser tourner sans limite.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(cancel.clone());
 
     let dem = st.dem.clone();
     let radius_m = req.radius_km * 1000.0;
-    let (mut grid, stats) = blocking(move || {
+    let f_mhz = params.f_mhz;
+    let (headers, body) = blocking(move || {
+        // Le jeton reste dans la tâche bloquante : une déconnexion ne libère pas le slot
+        // tant que le calcul (ou l'encodage) n'est pas réellement terminé.
+        let _permit = permit;
         let (s, w, n, e) = geo::circle_bbox(tx, radius_m);
         let ts = dem.tile_set(s, w, n, e, lim.max_tiles)?;
         let spec = CoverageSpec {
@@ -559,101 +634,120 @@ async fn coverage_handler(
             interp: req.interp,
             fast,
         };
-        Ok(coverage::compute(&ts, &spec))
+        let (mut grid, stats) = coverage::compute_cancellable(&ts, &spec, &cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::unavailable("calcul de couverture annulé"));
+        }
+        tracing::info!(?stats.radials, stats.elapsed_ms, "couverture calculée");
+
+        // Conversion de grandeur.
+        match req.output {
+            Quantity::PathLoss => {}
+            Quantity::RxPower => {
+                let (p, gr) = (req.budget.eirp_dbm.unwrap(), req.budget.rx_gain_dbi);
+                grid.data
+                    .iter_mut()
+                    .for_each(|v| *v = rx_power_dbm(p, gr, *v as f64) as f32);
+            }
+            Quantity::FieldStrength => {
+                let p = req.budget.eirp_dbm.unwrap();
+                grid.data
+                    .iter_mut()
+                    .for_each(|v| *v = field_strength_dbuvm(p, *v as f64, f_mhz) as f32);
+            }
+        }
+        let bounds = grid.bounds();
+
+        let mut headers = HeaderMap::new();
+        let b = format!(
+            "{},{},{},{}",
+            bounds.west, bounds.south, bounds.east, bounds.north
+        );
+        headers.insert(
+            "x-bounds",
+            HeaderValue::from_str(&b)
+                .map_err(|e| AppError::internal(format!("en-tête x-bounds : {e}")))?,
+        );
+        headers.insert("x-unit", HeaderValue::from_static(unit));
+        let stats_json = serde_json::to_string(&stats)
+            .map_err(|e| AppError::internal(format!("statistiques : {e}")))?;
+        headers.insert(
+            "x-coverage-stats",
+            HeaderValue::from_str(&stats_json)
+                .map_err(|e| AppError::internal(format!("en-tête x-coverage-stats : {e}")))?,
+        );
+
+        let body = match req.format {
+            Format::Png => {
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static("x-bounds, x-unit, x-coverage-stats"),
+                );
+                raster_out::grid_png(&grid, weak, strong, req.png_alpha)?
+            }
+            Format::Geotiff => {
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/tiff"));
+                headers.insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"coverage.tif\""),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static("x-bounds, x-unit, x-coverage-stats"),
+                );
+                raster_out::grid_geotiff(&grid)?
+            }
+            Format::F32 => {
+                let mut bytes = Vec::with_capacity(grid.data.len() * 4);
+                for v in &grid.data {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                headers.insert("x-width", HeaderValue::from(grid.width));
+                headers.insert("x-height", HeaderValue::from(grid.height));
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(
+                        "x-bounds, x-unit, x-coverage-stats, x-width, x-height",
+                    ),
+                );
+                bytes
+            }
+            Format::Json => {
+                let values: Vec<Option<f32>> = grid
+                    .data
+                    .iter()
+                    .map(|v| v.is_finite().then(|| (v * 100.0).round() / 100.0))
+                    .collect();
+                let body = json!({
+                    "quantity": req.output,
+                    "unit": unit,
+                    "bounds": bounds,
+                    "width": grid.width,
+                    "height": grid.height,
+                    "crs": "EPSG:4326",
+                    "order": "row-major, nord -> sud, ouest -> est",
+                    "stats": stats,
+                    "values": values,
+                });
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static("x-bounds, x-unit, x-coverage-stats"),
+                );
+                serde_json::to_vec(&body)
+                    .map_err(|e| AppError::internal(format!("sérialisation JSON : {e}")))?
+            }
+        };
+        Ok((headers, body))
     })
     .await?;
-    tracing::info!(?stats.radials, stats.elapsed_ms, "couverture calculée");
-
-    // Conversion de grandeur.
-    let f = params.f_mhz;
-    let (unit, weak, strong) = match req.output {
-        Quantity::PathLoss => ("dB", 180.0, 80.0),
-        Quantity::RxPower => {
-            let (p, g) = (req.budget.eirp_dbm.unwrap(), req.budget.rx_gain_dbi);
-            grid.data
-                .iter_mut()
-                .for_each(|v| *v = rx_power_dbm(p, g, *v as f64) as f32);
-            ("dBm", -120.0, -40.0)
-        }
-        Quantity::FieldStrength => {
-            let p = req.budget.eirp_dbm.unwrap();
-            grid.data
-                .iter_mut()
-                .for_each(|v| *v = field_strength_dbuvm(p, *v as f64, f) as f32);
-            ("dBuV/m", 20.0, 100.0)
-        }
-    };
-    let weak = req.color_weak.unwrap_or(weak);
-    let strong = req.color_strong.unwrap_or(strong);
-    let bounds = grid.bounds();
-
-    let mut headers = HeaderMap::new();
-    let b = format!(
-        "{},{},{},{}",
-        bounds.west, bounds.south, bounds.east, bounds.north
-    );
-    headers.insert("x-bounds", HeaderValue::from_str(&b).unwrap());
-    headers.insert("x-unit", HeaderValue::from_static(unit));
-    if let Ok(v) = HeaderValue::from_str(&serde_json::to_string(&stats).unwrap_or_default()) {
-        headers.insert("x-coverage-stats", v);
-    }
-    headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("x-bounds, x-unit, x-coverage-stats"),
-    );
-
-    match req.format {
-        Format::Png => {
-            let png =
-                blocking(move || Ok(raster_out::grid_png(&grid, weak, strong, req.png_alpha)?))
-                    .await?;
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-            Ok((headers, png).into_response())
-        }
-        Format::Geotiff => {
-            let tif = blocking(move || Ok(raster_out::grid_geotiff(&grid)?)).await?;
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/tiff"));
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"coverage.tif\""),
-            );
-            Ok((headers, tif).into_response())
-        }
-        Format::F32 => {
-            let mut bytes = Vec::with_capacity(grid.data.len() * 4);
-            for v in &grid.data {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            headers.insert("x-width", HeaderValue::from(grid.width));
-            headers.insert("x-height", HeaderValue::from(grid.height));
-            headers.insert(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static("x-bounds, x-unit, x-coverage-stats, x-width, x-height"),
-            );
-            Ok((headers, bytes).into_response())
-        }
-        Format::Json => {
-            let values: Vec<Option<f32>> = grid
-                .data
-                .iter()
-                .map(|v| v.is_finite().then(|| (v * 100.0).round() / 100.0))
-                .collect();
-            let body = json!({
-                "quantity": req.output,
-                "unit": unit,
-                "bounds": bounds,
-                "width": grid.width,
-                "height": grid.height,
-                "crs": "EPSG:4326",
-                "order": "row-major, nord -> sud, ouest -> est",
-                "stats": stats,
-                "values": values,
-            });
-            Ok((headers, Json(body)).into_response())
-        }
-    }
+    Ok((headers, body).into_response())
 }

@@ -15,13 +15,25 @@ pub fn terrain(lat: f64, lon: f64) -> f64 {
 
 /// Écrit une tuile au format Copernicus (PixelIsArea, origine décalée d'un demi-pixel).
 pub fn write_tile(root: &Path, lat: i32, lon: i32, width: usize) {
+    write_tile_with(root, lat, lon, width, |la, lo| terrain(la, lo) as f32);
+}
+
+/// Écrit une tuile de valeur constante (tests de bord entre tuiles).
+pub fn write_tile_uniform(root: &Path, lat: i32, lon: i32, width: usize, value: f32) {
+    write_tile_with(root, lat, lon, width, |_, _| value);
+}
+
+fn write_tile_with(root: &Path, lat: i32, lon: i32, width: usize, value: impl Fn(f64, f64) -> f32) {
     let key = TileKey { lat, lon };
     let name = key.name();
     let (dx, dy) = (1.0 / width as f64, 1.0 / 1200.0);
     let mut data = Vec::with_capacity(width * 1200);
     for r in 0..1200 {
         for c in 0..width {
-            data.push(terrain(lat as f64 + 1.0 - r as f64 * dy, lon as f64 + c as f64 * dx) as f32);
+            data.push(value(
+                lat as f64 + 1.0 - r as f64 * dy,
+                lon as f64 + c as f64 * dx,
+            ));
         }
     }
     let geo = GeoRef {

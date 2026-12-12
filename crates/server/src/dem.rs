@@ -9,15 +9,15 @@
 //! Les altitudes sont des hauteurs orthométriques (géoïde EGM2008) du modèle de *surface*
 //! (bâtiments et végétation inclus).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use lru::LruCache;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
@@ -31,12 +31,10 @@ pub struct TileKey {
 
 impl TileKey {
     pub fn containing(lat: f64, lon: f64) -> Self {
+        let lon = lon.rem_euclid(360.0);
         let mut lon_i = lon.floor() as i32;
         if lon_i >= 180 {
             lon_i -= 360;
-        }
-        if lon_i < -180 {
-            lon_i += 360;
         }
         Self {
             lat: (lat.floor() as i32).clamp(-90, 89),
@@ -56,6 +54,40 @@ impl TileKey {
             self.lon.abs()
         )
     }
+
+    /// Cette tuile et ses huit voisines (bornes du globe comprises).
+    pub fn with_neighbors(self) -> impl Iterator<Item = TileKey> {
+        let mut out = Vec::with_capacity(9);
+        for dlat in -1..=1 {
+            let lat = self.lat + dlat;
+            if !(-90..=89).contains(&lat) {
+                continue;
+            }
+            for dlon in -1..=1 {
+                let mut lon = self.lon + dlon;
+                if lon >= 180 {
+                    lon -= 360;
+                } else if lon < -180 {
+                    lon += 360;
+                }
+                out.push(TileKey { lat, lon });
+            }
+        }
+        out.into_iter()
+    }
+}
+
+/// Erreurs du MNE, classées à la source pour que l'API choisisse le bon code HTTP.
+#[derive(Debug, thiserror::Error)]
+pub enum DemError {
+    #[error("zone trop grande : {needed} tuiles nécessaires (max {max})")]
+    TooManyTiles { needed: usize, max: usize },
+    #[error("téléchargement MNE {url} : {message}")]
+    Download { url: String, message: String },
+    #[error("données MNE invalides ({path}) : {message}")]
+    Decode { path: PathBuf, message: String },
+    #[error("erreur d'E/S MNE ({path}) : {message}")]
+    Io { path: PathBuf, message: String },
 }
 
 /// Tuile décodée en mémoire.
@@ -174,6 +206,8 @@ pub struct DemConfig {
     pub base_url: String,
     pub mem_tiles: usize,
     pub http_timeout: Duration,
+    /// Threads du pool dédié aux E/S (chargement et téléchargement des tuiles).
+    pub io_threads: usize,
 }
 
 impl Default for DemConfig {
@@ -185,6 +219,7 @@ impl Default for DemConfig {
             base_url: "https://copernicus-dem-90m.s3.amazonaws.com".into(),
             mem_tiles: 64,
             http_timeout: Duration::from_secs(120),
+            io_threads: 4,
         }
     }
 }
@@ -207,6 +242,12 @@ pub struct Dem {
     cache: Mutex<LruCache<TileKey, Option<Arc<Tile>>>>,
     key_locks: Mutex<HashMap<TileKey, Arc<Mutex<()>>>>,
     agent: ureq::Agent,
+    /// Pool dédié aux E/S : les téléchargements ne prennent pas les threads rayon du calcul.
+    io_pool: rayon::ThreadPool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Dem {
@@ -222,15 +263,22 @@ impl Dem {
         };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(cfg.http_timeout))
+            .http_status_as_error(false)
             .proxy(proxy)
             .build()
             .into();
+        let io_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cfg.io_threads.max(1))
+            .thread_name(|i| format!("dem-io-{i}"))
+            .build()
+            .context("pool de threads MNE")?;
         let n = NonZeroUsize::new(cfg.mem_tiles.max(1)).unwrap();
         Ok(Self {
             cfg,
             cache: Mutex::new(LruCache::new(n)),
             key_locks: Mutex::new(HashMap::new()),
             agent,
+            io_pool,
         })
     }
 
@@ -258,31 +306,60 @@ impl Dem {
     }
 
     /// Charge une tuile (mémoire → disque → téléchargement). `None` = pas de tuile (océan).
-    pub fn tile(&self, key: TileKey) -> Result<Option<Arc<Tile>>> {
-        if let Some(t) = self.cache.lock().unwrap().get(&key) {
+    pub fn tile(&self, key: TileKey) -> Result<Option<Arc<Tile>>, DemError> {
+        if let Some(t) = lock(&self.cache).get(&key) {
             return Ok(t.clone());
         }
         // Verrou par tuile pour éviter les téléchargements/décodages concurrents en double.
-        let lock = {
-            let mut m = self.key_locks.lock().unwrap();
+        let key_lock = {
+            let mut m = lock(&self.key_locks);
             m.entry(key)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        let _g = lock.lock().unwrap();
-        if let Some(t) = self.cache.lock().unwrap().get(&key) {
-            return Ok(t.clone());
+        let loaded = {
+            let _g = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = lock(&self.cache).get(&key) {
+                return Ok(t.clone());
+            }
+            let loaded = self.load(key)?;
+            lock(&self.cache).put(key, loaded.clone());
+            loaded
+        };
+        // Nettoyage opportuniste : ne retire le verrou que si personne d'autre ne l'utilise.
+        let mut m = lock(&self.key_locks);
+        if Arc::strong_count(&key_lock) == 2 {
+            m.remove(&key);
         }
-        let loaded = self.load(key)?;
-        self.cache.lock().unwrap().put(key, loaded.clone());
         Ok(loaded)
     }
 
-    fn load(&self, key: TileKey) -> Result<Option<Arc<Tile>>> {
+    fn load(&self, key: TileKey) -> Result<Option<Arc<Tile>>, DemError> {
         for p in self.candidates(key) {
-            if p.is_file() {
-                tracing::debug!(tile = %key.name(), path = %p.display(), "tuile locale");
-                return Ok(Some(Arc::new(read_geotiff(&p)?)));
+            if !p.is_file() {
+                continue;
+            }
+            match read_geotiff(&p) {
+                Ok(t) => {
+                    tracing::debug!(tile = %key.name(), path = %p.display(), "tuile locale");
+                    return Ok(Some(Arc::new(t)));
+                }
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    if self.is_cache_path(&p) {
+                        // Tuile de cache corrompue : on la supprime pour la retélécharger.
+                        tracing::warn!(
+                            tile = %key.name(),
+                            path = %p.display(),
+                            error = %message,
+                            "tuile en cache illisible : suppression et nouvel essai"
+                        );
+                        let _ = std::fs::remove_file(&p);
+                        let _ = std::fs::remove_file(self.missing_marker(key));
+                    } else {
+                        return Err(DemError::Decode { path: p, message });
+                    }
+                }
             }
         }
         if self.missing_marker(key).exists() {
@@ -294,7 +371,13 @@ impl Dem {
             return Ok(None);
         }
         match self.download(key)? {
-            Some(path) => Ok(Some(Arc::new(read_geotiff(&path)?))),
+            Some(path) => {
+                let t = read_geotiff(&path).map_err(|e| DemError::Decode {
+                    path: path.clone(),
+                    message: format!("{e:#}"),
+                })?;
+                Ok(Some(Arc::new(t)))
+            }
             None => {
                 let _ = File::create(self.missing_marker(key));
                 Ok(None)
@@ -302,8 +385,17 @@ impl Dem {
         }
     }
 
+    fn is_cache_path(&self, p: &Path) -> bool {
+        p.starts_with(&self.cfg.cache_dir)
+            && !self
+                .cfg
+                .local_dir
+                .as_ref()
+                .is_some_and(|d| p.starts_with(d))
+    }
+
     /// Garantit la présence de la tuile sur disque (sans la décoder). Utilisé par `prefetch`.
-    pub fn ensure_on_disk(&self, key: TileKey) -> Result<DiskStatus> {
+    pub fn ensure_on_disk(&self, key: TileKey) -> Result<DiskStatus, DemError> {
         if self.candidates(key).iter().any(|p| p.is_file()) {
             return Ok(DiskStatus::Present);
         }
@@ -314,16 +406,7 @@ impl Dem {
             return Ok(DiskStatus::Absent);
         }
         match self.download(key)? {
-            Some(p) => {
-                // Contrôle minimal : en-tête TIFF valide.
-                let mut magic = [0u8; 4];
-                File::open(&p)?.read_exact(&mut magic)?;
-                if &magic[..2] != b"II" && &magic[..2] != b"MM" {
-                    let _ = std::fs::remove_file(&p);
-                    bail!("{} : fichier téléchargé invalide", key.name());
-                }
-                Ok(DiskStatus::Downloaded)
-            }
+            Some(_) => Ok(DiskStatus::Downloaded),
             None => {
                 let _ = File::create(self.missing_marker(key));
                 Ok(DiskStatus::Sea)
@@ -331,40 +414,110 @@ impl Dem {
         }
     }
 
-    fn download(&self, key: TileKey) -> Result<Option<PathBuf>> {
+    fn download(&self, key: TileKey) -> Result<Option<PathBuf>, DemError> {
         let name = key.name();
         let url = format!(
             "{}/{name}/{name}.tif",
             self.cfg.base_url.trim_end_matches('/')
         );
         tracing::info!(%url, "téléchargement de tuile");
-        let resp = match self.agent.get(&url).call() {
-            Ok(r) => r,
-            // Le bucket renvoie 403/404 pour les tuiles inexistantes (océan).
-            Err(ureq::Error::StatusCode(404 | 403)) => {
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|e| DemError::Download {
+                url: url.clone(),
+                message: e.to_string(),
+            })?;
+        let status = resp.status().as_u16();
+        if status == 404 || status == 403 {
+            // Le bucket S3 renvoie 404 NoSuchKey (et parfois 403 NoSuchKey) pour une tuile
+            // absente. Un 403 sans ce code peut venir d'un proxy, d'un WAF ou d'une politique
+            // d'accès : il ne doit pas être mémorisé comme « mer ».
+            let body = if status == 403 {
+                let mut s = String::new();
+                let _ = resp
+                    .into_body()
+                    .into_reader()
+                    .take(64 * 1024)
+                    .read_to_string(&mut s);
+                s
+            } else {
+                String::new()
+            };
+            if status == 404 || body.contains("<Code>NoSuchKey</Code>") {
                 tracing::info!(tile = %name, "tuile inexistante (mer)");
                 return Ok(None);
             }
-            Err(e) => return Err(anyhow!("téléchargement {url}: {e}")),
-        };
+            return Err(DemError::Download {
+                url,
+                message: "HTTP 403 sans NoSuchKey (proxy, WAF ou droits d'accès ?)".into(),
+            });
+        }
+        if !(200..=299).contains(&status) {
+            return Err(DemError::Download {
+                url,
+                message: format!("HTTP {status}"),
+            });
+        }
+        let expected = resp.body().content_length();
         let dir = self.cfg.cache_dir.join(&name);
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir).map_err(|e| DemError::Io {
+            path: dir.clone(),
+            message: e.to_string(),
+        })?;
         let dest = dir.join(format!("{name}.tif"));
         let tmp = dir.join(format!("{name}.tif.part"));
-        {
-            let mut out = File::create(&tmp)?;
+        let written = {
+            let mut out = File::create(&tmp).map_err(|e| DemError::Io {
+                path: tmp.clone(),
+                message: e.to_string(),
+            })?;
             let mut reader = resp.into_body().into_reader();
             let mut buf = vec![0u8; 1 << 16];
+            let mut written = 0u64;
             loop {
-                let n = reader.read(&mut buf)?;
+                let n = reader.read(&mut buf).map_err(|e| DemError::Download {
+                    url: url.clone(),
+                    message: format!("lecture du corps : {e}"),
+                })?;
                 if n == 0 {
                     break;
                 }
-                out.write_all(&buf[..n])?;
+                out.write_all(&buf[..n]).map_err(|e| DemError::Io {
+                    path: tmp.clone(),
+                    message: e.to_string(),
+                })?;
+                written += n as u64;
             }
-            out.sync_all()?;
+            out.sync_all().map_err(|e| DemError::Io {
+                path: tmp.clone(),
+                message: e.to_string(),
+            })?;
+            written
+        };
+        if let Some(expected) = expected {
+            if expected != written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(DemError::Download {
+                    url,
+                    message: format!("taille reçue {written} octets, Content-Length {expected}"),
+                });
+            }
         }
-        std::fs::rename(&tmp, &dest)?;
+        // Valide le fichier avant de l'exposer au cache : un portail captif qui renvoie
+        // une page HTML en 200 ne doit pas bloquer la zone jusqu'à intervention manuelle.
+        if let Err(e) = read_geotiff(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(DemError::Decode {
+                path: tmp,
+                message: format!("téléchargement invalide : {e:#}"),
+            });
+        }
+        std::fs::rename(&tmp, &dest).map_err(|e| DemError::Io {
+            path: dest.clone(),
+            message: e.to_string(),
+        })?;
         Ok(Some(dest))
     }
 
@@ -377,20 +530,36 @@ impl Dem {
         north: f64,
         east: f64,
         max_tiles: usize,
-    ) -> Result<TileSet> {
-        let keys = keys_for_bbox(south, west, north, east);
-        if keys.len() > max_tiles {
-            bail!(
-                "zone trop grande : {} tuiles nécessaires (max {max_tiles})",
-                keys.len()
-            );
+    ) -> Result<TileSet, DemError> {
+        self.tile_set_for_keys(keys_for_bbox(south, west, north, east), max_tiles)
+    }
+
+    /// Variante de `tile_set` pour un ensemble de clés déjà calculé (trajet, points isolés).
+    pub fn tile_set_for_keys<I>(&self, keys: I, max_tiles: usize) -> Result<TileSet, DemError>
+    where
+        I: IntoIterator<Item = TileKey>,
+    {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for k in keys {
+            if seen.insert(k) {
+                unique.push(k);
+            }
+        }
+        if unique.len() > max_tiles {
+            return Err(DemError::TooManyTiles {
+                needed: unique.len(),
+                max: max_tiles,
+            });
         }
         use rayon::prelude::*;
-        let loaded: Vec<(TileKey, Result<Option<Arc<Tile>>>)> = keys
-            .par_iter()
-            .with_max_len(1)
-            .map(|k| (*k, self.tile(*k)))
-            .collect();
+        let loaded = self.io_pool.install(|| {
+            unique
+                .par_iter()
+                .with_max_len(1)
+                .map(|k| (*k, self.tile(*k)))
+                .collect::<Vec<_>>()
+        });
         let mut tiles = HashMap::with_capacity(loaded.len());
         for (k, r) in loaded {
             tiles.insert(k, r?);
@@ -417,8 +586,24 @@ fn no_proxy_matches(url: &str) -> bool {
         .any(|p| !p.is_empty() && (p == "*" || host == p || host.ends_with(&format!(".{p}"))))
 }
 
+/// Nombre maximal de tuiles d'une emprise, sans les construire (garde-fou `prefetch`).
+pub fn bbox_key_count(south: f64, west: f64, north: f64, east: f64) -> usize {
+    let lat_a = south.floor().max(-90.0) as i32;
+    let lat_b = north.floor().min(89.0) as i32;
+    let lon_a = west.floor() as i32;
+    let lon_b = east.floor() as i32;
+    if lat_b < lat_a || lon_b < lon_a {
+        return 0;
+    }
+    let n_lat = (lat_b as i64 - lat_a as i64 + 1) as usize;
+    // 180° et −180° désignent la même tuile.
+    let n_lon = ((lon_b as i64 - lon_a as i64 + 1).max(0) as usize).min(360);
+    n_lat.saturating_mul(n_lon)
+}
+
 pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKey> {
     let mut keys = Vec::new();
+    let mut seen = HashSet::new();
     let lat_a = south.floor() as i32;
     let lat_b = north.floor() as i32;
     let lon_a = west.floor() as i32;
@@ -426,7 +611,7 @@ pub fn keys_for_bbox(south: f64, west: f64, north: f64, east: f64) -> Vec<TileKe
     for lat in lat_a.max(-90)..=lat_b.min(89) {
         for lon in lon_a..=lon_b {
             let k = TileKey::containing(lat as f64 + 0.5, lon as f64 + 0.5);
-            if !keys.contains(&k) {
+            if seen.insert(k) {
                 keys.push(k);
             }
         }
@@ -448,8 +633,23 @@ impl TileSet {
         self.tiles.is_empty()
     }
 
-    fn nearest_global(&self, lat: f64, lon: f64) -> f64 {
-        match self.tiles.get(&TileKey::containing(lat, lon)) {
+    /// Tuiles absentes (mer ou téléchargement désactivé), triées.
+    pub fn missing_keys(&self) -> Vec<TileKey> {
+        let mut keys: Vec<TileKey> = self
+            .tiles
+            .iter()
+            .filter(|(_, t)| t.is_none())
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn nearest_global(&self, lat: f64, lon: f64, dlat: f64) -> f64 {
+        // Les centres de pixels sont sur `k/1200` : à une latitude entière (46,0 par
+        // exemple), c'est la première ligne de la tuile du dessous (N45), pas N46.
+        let key = TileKey::containing(lat - 0.5 * dlat, lon);
+        match self.tiles.get(&key) {
             Some(Some(t)) => clean(t.nearest(lat, lon)),
             _ => 0.0,
         }
@@ -475,7 +675,7 @@ impl TileSet {
                 // Pixel dans une tuile voisine
                 let la = t.lat0 - r as f64 * t.dlat;
                 let lo = normalize_lon(t.lon0 + c as f64 * t.dlon);
-                self.nearest_global(la, lo)
+                self.nearest_global(la, lo, t.dlat)
             }
         };
         let v00 = get(r0, c0);
@@ -489,14 +689,12 @@ impl TileSet {
 }
 
 pub fn normalize_lon(lon: f64) -> f64 {
-    let mut l = lon;
-    while l >= 180.0 {
-        l -= 360.0;
+    let l = lon.rem_euclid(360.0);
+    if l >= 180.0 {
+        l - 360.0
+    } else {
+        l
     }
-    while l < -180.0 {
-        l += 360.0;
-    }
-    l
 }
 
 #[cfg(test)]
@@ -521,11 +719,34 @@ mod tests {
             TileKey::containing(-33.9, 151.2).name(),
             "Copernicus_DSM_COG_30_S34_00_E151_00_DEM"
         );
+        assert!((-180..180).contains(&TileKey::containing(0.0, 1e300).lon));
+        assert_eq!(TileKey::containing(0.0, 360.5).lon, 0);
     }
 
     #[test]
     fn bbox_keys() {
         let k = keys_for_bbox(45.2, 5.8, 46.1, 6.3);
         assert_eq!(k.len(), 4);
+        assert_eq!(bbox_key_count(45.2, 5.8, 46.1, 6.3), 4);
+    }
+
+    #[test]
+    fn neighbors_wrap() {
+        let keys: Vec<_> = TileKey { lat: 0, lon: 179 }.with_neighbors().collect();
+        assert!(keys.contains(&TileKey { lat: 0, lon: -180 }));
+        let keys: Vec<_> = TileKey { lat: 0, lon: -180 }.with_neighbors().collect();
+        assert!(keys.contains(&TileKey { lat: 0, lon: 179 }));
+        assert!(TileKey { lat: 89, lon: 0 }
+            .with_neighbors()
+            .all(|k| k.lat <= 89));
+    }
+
+    #[test]
+    fn normalize_longitudes() {
+        assert_eq!(normalize_lon(180.0), -180.0);
+        assert_eq!(normalize_lon(-180.0), -180.0);
+        assert_eq!(normalize_lon(181.0), -179.0);
+        assert_eq!(normalize_lon(-181.0), 179.0);
+        assert!(normalize_lon(1e300).is_finite());
     }
 }

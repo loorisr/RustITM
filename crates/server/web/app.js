@@ -538,6 +538,29 @@
     });
   }
 
+  // Export PNG géoréférencé : lignes linéaires en latitude (EPSG:4326), sans la
+  // reprojection Web Mercator qui sert uniquement à l'affichage Leaflet.
+  function exportCoveragePng(ly) {
+    const { width: W, height: H, data } = ly;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d'), img = ctx.createImageData(W, H), px = img.data;
+    const span = ly.strong - ly.weak;
+    for (let i = 0; i < W * H; i++) {
+      const t = (data[i] - ly.weak) / span, o = i * 4;
+      if (!(t >= 0)) continue; // NaN ou sous le seuil : transparent
+      const k = (t >= 1 ? 255 : (t * 255) | 0) * 3;
+      px[o] = LUT[k]; px[o + 1] = LUT[k + 1]; px[o + 2] = LUT[k + 2]; px[o + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    const base = `couverture_${ly.site}_${ly.quantity}`;
+    cv.toBlob(bl => { if (bl) download(bl, `${base}.png`); });
+    const b = ly.bounds, dx = (b.east - b.west) / W, dy = (b.north - b.south) / H;
+    // World file : taille du pixel, puis centre du pixel (0,0), coin nord-ouest.
+    const pgw = [dx, 0, 0, -dy, b.west + dx / 2, b.north - dy / 2].join('\n') + '\n';
+    download(new Blob([pgw], { type: 'text/plain' }), `${base}.pgw`);
+  }
+
   async function computeCoverage() {
     const site = state.sites.find(s => s.id === $('#cov-site').value);
     if (!site) return;
@@ -570,7 +593,7 @@
       renderLayers();
       toast(`Couverture calculée : ${fmt(stats.itm_calls / 1e6, 2)} M appels ITM en ${fmt(ly.secs, 1)} s.`, 'ok');
     } catch (err) {
-      if (err.name === 'AbortError') toast('Calcul annulé (le serveur termine le calcul en cours).');
+      if (err.name === 'AbortError') toast('Calcul annulé.');
       else toast('Couverture : ' + err.message, 'error');
     } finally {
       clearInterval(tick);
@@ -598,7 +621,7 @@
         </div>
         <div class="hint">Valeurs ${fmt(ly.min, 1)} à ${fmt(ly.max, 1)} ${ly.unit} · ${ly.width}×${ly.height} px · ${fmt(ly.secs, 1)} s</div>
         <div class="card-actions small">
-          <button data-a="zoom">Zoom</button><button data-a="geotiff">GeoTIFF</button><button data-a="png" title="Rendu affiché (Web Mercator)">PNG</button>
+          <button data-a="zoom">Zoom</button><button data-a="geotiff">GeoTIFF</button><button data-a="png" title="PNG EPSG:4326 + fichier .pgw">PNG</button>
           <button data-a="delete" class="danger">Supprimer</button>
         </div>
       </li>`).join('');
@@ -633,7 +656,7 @@
       layers.splice(layers.indexOf(ly), 1);
       renderLayers();
     }
-    if (a === 'png') ly.canvas.toBlob(bl => download(bl, `couverture_${ly.site}_${ly.quantity}.png`));
+    if (a === 'png') exportCoveragePng(ly);
     if (a === 'geotiff') {
       e.target.disabled = true;
       e.target.innerHTML = '<span class="spinner" style="border-color:#ccc;border-top-color:#2563eb"></span>';

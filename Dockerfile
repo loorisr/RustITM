@@ -2,9 +2,20 @@
 # Static (musl) binary built natively on Alpine, shipped in an empty "scratch" image.
 # Multi-arch: docker buildx build --platform linux/amd64,linux/arm64 .
 
-FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev gcc
+FROM rust:1-alpine AS chef
+RUN apk add --no-cache musl-dev gcc \
+ && cargo install cargo-chef --locked
 WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

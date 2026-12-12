@@ -75,15 +75,20 @@ cargo build --release
 | `DEM_DOWNLOAD` | `true` | Download missing tiles automatically |
 | `DEM_BASE_URL` | `https://copernicus-dem-90m.s3.amazonaws.com` | Tile source |
 | `DEM_MEM_TILES` | `64` | Tiles kept in memory (~5.8 MB each) |
+| `DEM_IO_THREADS` | `4` | Threads dedicated to DEM I/O (downloads/decodes) |
 | `MAX_P2P_KM` | `1000` | Max point-to-point distance |
 | `MAX_RADIUS_KM` | `150` | Max coverage radius |
 | `MAX_GRID_SIDE` | `6001` | Max grid side (pixels) |
-| `MAX_TILES` | `64` | Max tiles per request |
+| `MAX_TILES` | `64` | Max tiles actually loaded per request |
+| `MAX_RADIALS` | `7200` | Max radials per coverage (raise it for cleaner edges at large radii) |
+| `MAX_ELEVATION_POINTS` | `10000` | Max points per `POST /v1/elevation` |
 | `PROFILE_STEP_M` | `92.66` (3″) | Point-to-point profile step |
 | `COVERAGE_CONCURRENCY` | `2` | Simultaneous coverage jobs (beyond that: HTTP 503) |
+| `BLOCKING_CONCURRENCY` | `32` | Simultaneous blocking p2p/elevation jobs |
+| `REQUEST_TIMEOUT_S` | `600` | HTTP request timeout (coverage computation included) |
 | `RUST_LOG` | `info` | Log level |
 
-Local tiles are looked up as both `DIR/<name>.tif` and `DIR/<name>/<name>.tif` (the AWS bucket layout), using the official name, e.g. `Copernicus_DSM_COG_30_N45_00_E005_00_DEM`. A tile that doesn't exist in the Copernicus dataset (open ocean) is treated as 0 m. This is remembered with a `.missing` file in the cache, so the tile isn't requested again. `HTTPS_PROXY` and `NO_PROXY` are honoured.
+Local tiles are looked up as both `DIR/<name>.tif` and `DIR/<name>/<name>.tif` (the AWS bucket layout), using the official name, e.g. `Copernicus_DSM_COG_30_N45_00_E005_00_DEM`. A tile that doesn't exist in the Copernicus dataset (open ocean) is treated as 0 m. This is remembered with a `.missing` file in the cache, so the tile isn't requested again; only a 404 (or a 403 explicitly carrying S3's `NoSuchKey`) creates it, never a generic proxy/WAF 403. `HTTPS_PROXY` and `NO_PROXY` are honoured.
 
 To pre-fill a local folder with the AWS CLI: `aws s3 sync --no-sign-request s3://copernicus-dem-90m/ ./glo90 --exclude "*" --include "*N4[4-6]*E00[4-7]*"`.
 
@@ -114,7 +119,7 @@ curl -X POST localhost:8080/v1/p2p -H 'content-type: application/json' -d '{
 }'
 ```
 
-The response contains `path_loss_db` (basic transmission loss), `free_space_loss_db`, `excess_loss_db`, `rx_power_dbm`, `field_strength_dbuvm`, `distance_km`, `bearing_deg` and `tx_ground_m` / `rx_ground_m`, plus:
+The response contains `path_loss_db` (basic transmission loss), `free_space_loss_db`, `excess_loss_db`, `rx_power_dbm`, `field_strength_dbuvm`, `distance_km`, `bearing_deg` and `tx_ground_m` / `rx_ground_m`, plus `missing_tiles` (DEM tiles read as 0 m, if any), and:
 
 - `mode`: the region of ITM's reference curve (`line_of_sight`, `diffraction`, `troposcatter`), exactly as in the NTIA reference;
 - `path_geometry`: the actual path geometry over the terrain (`line_of_sight`, `single_horizon`, `double_horizon`). The two can differ: ITM can stay in its "LOS" region on an obstructed path;
@@ -143,15 +148,15 @@ curl -X POST localhost:8080/v1/coverage -H 'content-type: application/json' -o c
 | `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = fast horizons only (same result as exact on the test maps, ~1.4× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between; `true` = `50`, as in Signal-Server (~2.6–2.9× faster, 99.7 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
 | `rx_height_m` | `2` | |
 | `output` | `path_loss` | `path_loss` (dB), `rx_power` (dBm), `field_strength` (dBµV/m). The last two need `eirp_dbm` |
-| `format` | `png` | `png` (RGBA, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json`, `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers) |
+| `format` | `png` | `png` (RGBA, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json` (limited to 1,000,000 pixels), `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers) |
 | `color_weak`, `color_strong` | depends on `output` | PNG palette bounds |
 | `png_alpha` | `200` | PNG opacity |
 
-Response headers give `x-bounds` (`west,south,east,north`, ready for a Leaflet `L.imageOverlay`), `x-unit` and `x-coverage-stats` (radials, ITM calls, duration).
+Response headers give `x-bounds` (`west,south,east,north`, ready for a Leaflet `L.imageOverlay`), `x-unit` and `x-coverage-stats` (radials, ITM calls, duration, and `missing_tiles` when the DEM lacked some of them). If the client disconnects, the blocking coverage job notices at the next radial and stops; its concurrency slot is only released when the job (including PNG/GeoTIFF encoding) has really finished.
 
 **Grid.** The output grid is the GLO-90 grid: 3″ in latitude (≈ 93 m). In longitude the step is 3″ below 50° latitude, then 4.5″, 6″, 9″, 15″ and 30″ towards the poles, matching the Copernicus tiles. Coverage pixel centres coincide with DEM pixel centres (checked with GDAL). The radial step is 3″ (≈ 93 m).
 
-**Method.** There are about 2πR / (smallest pixel side) radials, capped at 7200. Each radial's terrain profile is extracted once, then ITM P2P is called with the sub-profile `[0..k]` for step `k`.
+**Method.** There are about 2πR / (smallest pixel side) radials, capped at `MAX_RADIALS` (default 7200). At 150 km on the native grid the ideal count is about 14,400, so the default cap doubles the angular spacing at the outer edge; raise `MAX_RADIALS` if that matters for `interp: nearest`. Each radial's terrain profile is extracted once, then ITM P2P is called with the sub-profile `[0..k]` for step `k`.
 
 - `interp: "nearest"` (default): each pixel takes the value of the nearest (radial, step) point, and ITM is only called at the points that at least one pixel uses. That is at most one ITM call per pixel, as in Signal-Server, where each pixel belongs to a single ray. Near the transmitter many radials cross the same pixel, so this skips most of the calls there.
 - `interp: "bilinear"`: ITM is called at every step of every radial, and the polar result is resampled onto the lat/lon grid by bilinear interpolation in (azimuth, distance).
@@ -165,7 +170,9 @@ With `fast: true` (N = 50) the same `nearest` map takes 0.31 s on 20 threads and
 ### Elevation
 
 - `GET /v1/elevation?lat=45.2&lon=5.75`
-- `POST /v1/elevation` with `{"points":[{"lat":..,"lon":..}, ...]}` (up to 10,000 points)
+- `POST /v1/elevation` with `{"points":[{"lat":..,"lon":..}, ...]}` (up to `MAX_ELEVATION_POINTS`, default 10,000).
+
+Both responses list `missing_tiles` when the DEM lacked some tiles.
 
 ### Other
 
@@ -181,7 +188,7 @@ The UI is served at `/`. It is plain JavaScript with no build step, and Leaflet 
 - **Radio**: band presets (PMR446, LoRa, marine VHF, GSM, Wi-Fi…), ground types, climate and advanced ITM parameters.
 - The status bar shows the cursor position, DEM elevation and the value of the coverage layer under the cursor.
 
-The UI fetches coverage in the `f32` format and reprojects it row by row to Web Mercator in the browser, so it lines up exactly under Leaflet. PNG and GeoTIFF files produced by the server stay in EPSG:4326.
+The UI fetches coverage in the `f32` format and reprojects it row by row to Web Mercator in the browser, so it lines up exactly under Leaflet. The PNG export button writes a separate EPSG:4326 image (rows linear in latitude) plus a `.pgw` world file; GeoTIFF files are also EPSG:4326.
 
 ## CI / publishing
 
