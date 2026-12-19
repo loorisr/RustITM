@@ -186,6 +186,7 @@ pub fn grid_png(g: &Grid, weak: f32, strong: f32, alpha: u8) -> Result<Vec<u8>> 
         let mut enc = png::Encoder::new(&mut out, g.width as u32, g.height as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
         let mut w = enc.write_header()?;
         w.write_image_data(&rgba)?;
     }
