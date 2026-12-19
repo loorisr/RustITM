@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dem::TileSet;
 use crate::geo::{bearing, distance, radial_profile, LatLon, EARTH_R};
+use crate::radio::TxAntenna;
 
 pub struct CoverageSpec {
     pub tx: LatLon,
@@ -27,6 +28,10 @@ pub struct CoverageSpec {
     /// 1 = grille native GLO-90 ; 2, 4… = un pixel GLO-90 sur N (aperçu rapide)
     pub downsample: u32,
     pub params: itm::P2pParams,
+    /// Sursol uniforme (m), voir `itm::raise_clutter` ; 0 = aucun
+    pub clutter_m: f64,
+    /// Antenne directive : son atténuation est ajoutée à l'affaiblissement de chaque point
+    pub antenna: Option<TxAntenna>,
     pub max_radials: usize,
     pub interp: Interp,
     /// Mode ITM rapide, approché (comme `-fast N` de Signal-Server) : 0 = exact (défaut) ;
@@ -38,7 +43,9 @@ pub struct CoverageSpec {
 enum RadialItm<'a> {
     Exact {
         params: &'a itm::P2pParams,
-        elev: &'a [f64],
+        ground: &'a [f64],
+        /// Profil avec sursol
+        elev: Vec<f64>,
         step: f64,
         hint: itm::DeltaHHint,
     },
@@ -46,32 +53,45 @@ enum RadialItm<'a> {
 }
 
 impl<'a> RadialItm<'a> {
-    fn new(spec: &'a CoverageSpec, elev: &'a [f64], step: f64) -> Self {
+    fn new(spec: &'a CoverageSpec, ground: &'a [f64], step: f64) -> Self {
         if spec.fast > 0 {
-            if let Ok(f) = itm::FastRadial::new(&spec.params, elev, step, spec.fast) {
+            if let Ok(f) =
+                itm::FastRadial::new(&spec.params, ground, step, spec.fast, spec.clutter_m)
+            {
                 return RadialItm::Fast(Box::new(f));
             }
         }
         RadialItm::Exact {
             params: &spec.params,
-            elev,
+            ground,
+            elev: itm::raise_clutter(ground, spec.clutter_m),
             step,
             hint: itm::DeltaHHint::default(),
         }
     }
 
     #[inline]
-    fn loss(&mut self, k: usize) -> Option<f32> {
+    fn loss(&mut self, k: usize, antenna: Option<&TxAntenna>, azimuth: f64) -> Option<f32> {
         let r = match self {
             RadialItm::Exact {
                 params,
+                ground,
                 elev,
                 step,
                 hint,
-            } => itm::p2p_hinted(params, &elev[..=k], *step, hint),
+            } => {
+                let raised = std::mem::replace(&mut elev[k], ground[k]);
+                let r = itm::p2p_hinted(params, &elev[..=k], *step, hint);
+                elev[k] = raised;
+                r
+            }
             RadialItm::Fast(f) => f.loss(k),
         };
-        r.ok().map(|r| r.loss_db as f32)
+        let r = r.ok()?;
+        let att = antenna.map_or(0.0, |a| {
+            a.attenuation_db(azimuth, r.intermediate.terrain_theta_hzn[0])
+        });
+        Some((r.loss_db + att) as f32)
     }
 }
 
@@ -226,7 +246,7 @@ fn polar_pos(
     Some((fj, fk))
 }
 
-/// Calcule l'affaiblissement de base (dB) sur la grille.
+/// Calcule l'affaiblissement de base (dB) sur la grille, plus l'atténuation de l'antenne.
 pub fn compute(tiles: &TileSet, spec: &CoverageSpec) -> (Grid, CoverageStats) {
     compute_cancellable(tiles, spec, &AtomicBool::new(false))
 }
@@ -335,7 +355,7 @@ fn compute_nearest(
             for k in 2..=k_max {
                 if need[k] {
                     calls += 1;
-                    match eval.loss(k) {
+                    match eval.loss(k, spec.antenna.as_ref(), brg) {
                         Some(v) => out[k] = v,
                         None => errors += 1,
                     }
@@ -386,7 +406,7 @@ fn compute_bilinear(
             let mut errors = 0u64;
             let mut eval = RadialItm::new(spec, &elev, step);
             for (k, v) in out.iter_mut().enumerate().skip(2) {
-                match eval.loss(k) {
+                match eval.loss(k, spec.antenna.as_ref(), brg) {
                     Some(l) => *v = l,
                     None => errors += 1,
                 }

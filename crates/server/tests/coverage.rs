@@ -30,6 +30,8 @@ fn spec_fast(interp: Interp, fast: u32) -> CoverageSpec {
             f_mhz: 446.0,
             ..Default::default()
         },
+        clutter_m: 0.0,
+        antenna: None,
         max_radials: 7200,
         interp,
         fast,
@@ -77,6 +79,92 @@ fn fast_mode_close_to_exact() {
                     "{interp:?} fast={n}: {r1} {r3}"
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn clutter_matches_p2p_and_adds_loss() {
+    with_tiles(|ts| {
+        let mean = |g: &itm_server::coverage::Grid| {
+            let v: Vec<f64> = g
+                .data
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|v| *v as f64)
+                .collect();
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        let (bare, _) = compute(ts, &spec(Interp::Nearest));
+        let with = |fast| {
+            let mut sp = spec_fast(Interp::Nearest, fast);
+            sp.clutter_m = 15.0;
+            compute(ts, &sp)
+        };
+        let (exact, stats) = with(0);
+        let (fast, _) = with(1);
+        assert_eq!(stats.itm_errors, 0);
+        assert!(mean(&exact) > mean(&bare) + 3.0);
+        for (a, b) in exact.data.iter().zip(&fast.data) {
+            assert!(a.is_nan() && b.is_nan() || (a - b).abs() < 0.01, "{a} {b}");
+        }
+        // Pixel plein nord au bord : sursol partout sauf au pied des deux antennes.
+        let c = exact.width / 2;
+        let r = (0..exact.height)
+            .find(|r| exact.data[r * exact.width + c].is_finite())
+            .unwrap();
+        let p = itm_server::coverage::pixel_center(&exact, r, c);
+        let j = (bearing(TX, p) / TAU * stats.radials as f64).round() as usize % stats.radials;
+        let k = (distance(TX, p) / stats.step_m).round() as usize;
+        let az = TAU * j as f64 / stats.radials as f64;
+        let ground = radial_profile(ts, TX, az, stats.step_m, k);
+        let mut z: Vec<f64> = ground.iter().map(|v| v + 15.0).collect();
+        z[0] = ground[0];
+        z[k] = ground[k];
+        let want = itm::p2p(&spec(Interp::Nearest).params, &z, stats.step_m).unwrap();
+        assert_eq!(exact.data[r * exact.width + c], want.loss_db as f32);
+    });
+}
+
+#[test]
+fn directional_antenna_adds_its_attenuation() {
+    let ant = itm_server::radio::TxAntenna {
+        azimuth_deg: 70.0,
+        pattern: Default::default(),
+        h_beamwidth_deg: 60.0,
+        v_beamwidth_deg: 15.0,
+        front_back_db: 25.0,
+        downtilt_deg: 3.0,
+    };
+    with_tiles(|ts| {
+        for fast in [0, 1] {
+            let mut sp = spec_fast(Interp::Nearest, fast);
+            let (omni, _) = compute(ts, &sp);
+            sp.antenna = Some(ant);
+            let (dir, stats) = compute(ts, &sp);
+            let (n_rad, step) = (stats.radials, stats.step_m);
+            let (mut front, mut back) = (0, 0);
+            for i in (0..dir.data.len()).step_by(37) {
+                if !dir.data[i].is_finite() {
+                    continue;
+                }
+                let p = itm_server::coverage::pixel_center(&dir, i / dir.width, i % dir.width);
+                let j = (bearing(TX, p) / TAU * n_rad as f64).round() as usize % n_rad;
+                let k =
+                    ((distance(TX, p) / step).round() as usize).clamp(2, stats.steps_per_radial);
+                let az = TAU * j as f64 / n_rad as f64;
+                let elev = radial_profile(ts, TX, az, step, k);
+                let r = itm::p2p(&sp.params, &elev, step).unwrap();
+                let want = ant.attenuation_db(az, r.intermediate.terrain_theta_hzn[0]);
+                let got = (dir.data[i] - omni.data[i]) as f64;
+                assert!(
+                    (got - want).abs() < 0.01,
+                    "fast={fast} {i}: {got} vs {want}"
+                );
+                front += (want < 3.0) as usize;
+                back += (want == 25.0) as usize;
+            }
+            assert!(front > 50 && back > 50, "{front} {back}");
         }
     });
 }

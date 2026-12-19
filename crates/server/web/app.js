@@ -34,7 +34,43 @@
   ];
   const DEFAULT_RADIO = {
     frequency_mhz: 446.1, polarization: 'vertical', climate: 'continental_temperate', epsilon: 15, sigma: 0.005,
-    n0: 301, mdvar: 12, time: 50, location: 50, situation: 50, rx_gain_dbi: 0, default_eirp_dbm: 30,
+    n0: 301, mdvar: 12, time: 50, location: 50, situation: 50, rx_gain_dbi: 0, default_eirp_dbm: 30, clutter_height_m: 0,
+  };
+  // Antenne directive : [champ, libellé, défaut, min, max] ; mêmes bornes que le serveur,
+  // sauf le gain, qui ne sert qu'ici à calculer la PIRE.
+  const ANTENNA = [
+    ['gain_dbi', 'Gain (dBi)', 0, -20, 60],
+    ['azimuth_deg', 'Azimut (°)', 0, 0, 360], ['h_beamwidth_deg', 'Ouv. horiz. (°)', 65, 1, 180], ['v_beamwidth_deg', 'Ouv. vert. (°)', 65, 1, 180],
+    ['front_back_db', 'Av./arrière (dB)', 30, 0, 60], ['downtilt_deg', 'Tilt bas (°)', 0, -90, 90],
+  ];
+  const PATTERNS = { directional: 'Un lobe', bidirectional: 'Deux lobes opposés', omni: 'Tous azimuts' };
+  const makeAntenna = (src = {}, model = null) => ({
+    ...Object.fromEntries(ANTENNA.map(([k, , def, lo, hi]) => [k, typeof src[k] === 'number' && src[k] >= lo && src[k] <= hi ? src[k] : def])),
+    pattern: Object.hasOwn(PATTERNS, src.pattern) ? src.pattern : 'directional',
+    // Site enregistré avant l'ajout du gain : celui du modèle.
+    ...(src.gain_dbi === undefined && Object.hasOwn(ANTENNA_MODELS, model) ? { gain_dbi: ANTENNA_MODELS[model][0] } : {}),
+  });
+  // Modèles : [gain typique (dBi), polarisation horizontale ? => [forme, ouv. horiz., ouv. vert., atténuation max]].
+  // Valeurs indicatives en espace libre. Une Yagi est plus étroite dans le plan de ses éléments :
+  // ses ouvertures s'échangent avec la polarisation.
+  const beam = (e, h, fb) => horiz => horiz ? ['directional', e, h, fb] : ['directional', h, e, fb];
+  const fixed = (...shape) => () => shape;
+  const ANTENNA_MODELS = {
+    'Dipôle λ/2': [2, horiz => horiz ? ['bidirectional', 78, 180, 20] : ['omni', 180, 78, 20]],
+    'Verticale λ/4 (ground plane)': [2, fixed('omni', 180, 78, 20)],
+    'Verticale colinéaire courte': [6, fixed('omni', 180, 30, 20)],
+    'Verticale colinéaire longue': [9, fixed('omni', 180, 14, 20)],
+    'HB9CV (2 éléments)': [6, beam(68, 120, 15)],
+    'Yagi 3 éléments': [7.5, beam(62, 90, 18)],
+    'Yagi 5 éléments': [9.5, beam(52, 68, 18)],
+    'Yagi 7 éléments': [11.5, beam(45, 52, 20)],
+    'Yagi 10 éléments': [13, beam(37, 41, 20)],
+    'Yagi 15 éléments': [15, beam(30, 32, 22)],
+    'Log-périodique': [7, beam(65, 100, 20)],
+    'Patch': [8, fixed('directional', 70, 70, 20)],
+    'Panneau sectoriel 65°': [17, fixed('directional', 65, 8, 28)],
+    'Panneau sectoriel 120°': [15, fixed('directional', 120, 7, 25)],
+    'Parabole 10°': [25, fixed('directional', 10, 10, 30)],
   };
   const QUANTITIES = {
     rx_power: { label: 'Puissance reçue', unit: 'dBm', weak: -120, strong: -40 },
@@ -50,6 +86,10 @@
   state.sites ??= [];
   state.radio = { ...DEFAULT_RADIO, ...(state.radio || {}) };
   state.view ??= { center: [46.6, 2.4], zoom: 6 };
+  state.sites.forEach(s => {
+    if (s.eirp_dbm !== undefined) { s.power_dbm ??= s.eirp_dbm; delete s.eirp_dbm; } // ancien nom
+    if (s.antenna) s.antenna = makeAntenna(s.antenna, s.antenna_model);
+  });
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* stockage indisponible */ } };
 
   let info = { limits: { max_radius_km: 150, max_grid_side: 6001, max_radials: 7200 } };
@@ -74,7 +114,7 @@
     return {
       frequency_mhz: p.frequency_mhz, polarization: p.polarization, climate: p.climate, n0: p.n0,
       epsilon: p.epsilon, sigma: p.sigma, mdvar: +p.mdvar, time: p.time, location: p.location, situation: p.situation,
-      rx_gain_dbi: p.rx_gain_dbi,
+      rx_gain_dbi: p.rx_gain_dbi, clutter_height_m: p.clutter_height_m,
     };
   }
 
@@ -134,7 +174,41 @@
 
   // ---------------------------------------------------------------- sites
   function siteIcon(s) {
-    return L.divIcon({ className: '', html: `<div class="site-icon${s.id === selectedSite ? ' sel' : ''}" style="background:${s.color}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+    const a = s.antenna;
+    const w = a && (a.pattern === 'omni' ? 360 : a.h_beamwidth_deg);
+    const back = a?.pattern === 'bidirectional' ? ` 180deg, ${s.color} 0 ${180 + w}deg, transparent 0` : '';
+    const beam = a ? `<div class="site-beam" style="background:conic-gradient(from ${a.azimuth_deg - w / 2}deg, ${s.color} ${w}deg, transparent 0${back})"></div>` : '';
+    return L.divIcon({ className: '', html: `${beam}<div class="site-icon${s.id === selectedSite ? ' sel' : ''}" style="background:${s.color}"></div>`, iconSize: [18, 18], iconAnchor: [9, 9] });
+  }
+  // Recalcule la forme des antennes choisies par modèle (elle dépend de la polarisation).
+  function applyAntennaModels() {
+    for (const s of state.sites) {
+      const m = ANTENNA_MODELS[s.antenna_model];
+      if (!m || !s.antenna) continue;
+      const [pattern, h_beamwidth_deg, v_beamwidth_deg, front_back_db] = m[1](state.radio.polarization === 'horizontal');
+      Object.assign(s.antenna, { pattern, h_beamwidth_deg, v_beamwidth_deg, front_back_db });
+      syncMarker(s);
+    }
+  }
+  // `s.power_dbm` est la puissance à l'entrée de l'antenne ; sans antenne (0 dBi), c'est la PIRE.
+  const eirp = s => s.power_dbm + (s.antenna?.gain_dbi ?? 0);
+  function txParams(s) {
+    const { gain_dbi, ...tx_antenna } = s.antenna || {};
+    return { eirp_dbm: eirp(s), tx_antenna: s.antenna ? tx_antenna : null };
+  }
+  function antennaFields(s) {
+    const a = s.antenna, opt = (v, label, sel) => `<option value="${esc(v)}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
+    const model = a ? s.antenna_model || 'custom' : '';
+    const omni = a?.pattern === 'omni';
+    return `<label>Antenne</label>
+          <select data-f="antenna_model">${opt('', 'Isotrope (0 dBi)', model === '')}${Object.entries(ANTENNA_MODELS).map(([k, [g]]) =>
+            opt(k, `${k} · ~${fmt(g, g % 1 ? 1 : 0)} dBi`, model === k)).join('')}${opt('custom', 'Personnalisée', model === 'custom')}</select>
+          ${a ? `<div class="card-fields">
+            <div><label>Diagramme</label><select data-f="pattern">${Object.entries(PATTERNS).map(([k, l]) => opt(k, l, a.pattern === k)).join('')}</select></div>
+            ${ANTENNA.filter(([k]) => !omni || (k !== 'azimuth_deg' && k !== 'h_beamwidth_deg')).map(([k, label, , lo, hi]) =>
+              `<div><label>${k === 'front_back_db' && a.pattern !== 'directional' ? 'Attén. max (dB)' : label}</label><input type="number" data-f="${k}" value="${a[k]}" min="${lo}" max="${hi}" step="any"></div>`).join('')}
+          </div>
+          <p class="hint"><b>PIRE max : ${fmt(eirp(s))} dBm</b> (puissance + gain ; déduisez les pertes de câble de la puissance). Valeurs typiques, à ajuster avec la fiche de l'antenne.</p>` : ''}`;
   }
   function syncMarker(s) {
     let m = markers.get(s.id);
@@ -155,7 +229,7 @@
   }
   function addSite(p, extra = {}) {
     const n = state.sites.length;
-    const s = { id: uid(), name: `Site ${n + 1}`, lat: p.lat, lon: p.lon, height_m: 20, eirp_dbm: state.radio.default_eirp_dbm, color: SITE_COLORS[n % SITE_COLORS.length], ...extra };
+    const s = { id: uid(), name: `Site ${n + 1}`, lat: p.lat, lon: p.lon, height_m: 20, power_dbm: state.radio.default_eirp_dbm, color: SITE_COLORS[n % SITE_COLORS.length], ...extra };
     state.sites.push(s);
     save(); selectSite(s.id);
     toast(`${s.name} ajouté.`, 'ok');
@@ -186,9 +260,10 @@
           <div class="mono muted">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}</div>
           <div class="card-fields">
             <div><label>Hauteur (m)</label><input type="number" data-f="height_m" value="${s.height_m}" min="0.5" max="3000" step="0.5"></div>
-            <div><label>PIRE (dBm)</label><input type="number" data-f="eirp_dbm" value="${s.eirp_dbm}" step="0.1"></div>
+            <div><label>Puiss. (dBm)</label><input type="number" data-f="power_dbm" value="${s.power_dbm}" step="0.1"></div>
             <div><label>Couleur</label><input type="color" data-f="color" value="${s.color}"></div>
           </div>
+          ${antennaFields(s)}
           <div class="card-actions small">
             <button data-a="center">Centrer</button><button data-a="link">Liaison</button>
             <button data-a="coverage">Couverture</button><button data-a="delete" class="danger">Supprimer</button>
@@ -208,8 +283,21 @@
     if (!li || !f) return;
     const s = state.sites.find(x => x.id === li.dataset.id);
     let v = e.target.value;
-    if (f === 'height_m' || f === 'eirp_dbm') { v = parseFloat(v); if (!isFinite(v)) return; }
-    s[f] = v;
+    if (f === 'height_m' || f === 'power_dbm') { v = parseFloat(v); if (!isFinite(v)) return; }
+    const ant = ANTENNA.find(a => a[0] === f);
+    if (f === 'antenna_model') {
+      s.antenna = v ? s.antenna || makeAntenna() : null;
+      s.antenna_model = Object.hasOwn(ANTENNA_MODELS, v) ? v : null;
+      if (s.antenna_model) s.antenna.gain_dbi = ANTENNA_MODELS[v][0];
+      applyAntennaModels();
+    } else if (f === 'pattern') { s.antenna.pattern = v; s.antenna_model = null; }
+    else if (ant) {
+      v = parseFloat(v);
+      if (v >= ant[3] && v <= ant[4]) {
+        s.antenna[f] = v;
+        if (!['azimuth_deg', 'downtilt_deg', 'gain_dbi'].includes(f)) s.antenna_model = null; // forme modifiée
+      } else toast(`${ant[1]} : entre ${ant[3]} et ${ant[4]}.`, 'error');
+    } else s[f] = v;
     save(); syncMarker(s); renderSites();
   });
   $('#site-list').addEventListener('click', e => {
@@ -237,14 +325,18 @@
       let n = 0;
       for (const s of list) {
         if (!isFinite(s.lat) || !isFinite(s.lon)) continue;
+        const power = s.power_dbm ?? s.eirp_dbm; // ancien nom
         state.sites.push({
           id: uid(), name: String(s.name || `Site ${state.sites.length + 1}`), lat: +s.lat, lon: +s.lon,
-          height_m: isFinite(s.height_m) ? +s.height_m : 20, eirp_dbm: isFinite(s.eirp_dbm) ? +s.eirp_dbm : state.radio.default_eirp_dbm,
+          height_m: isFinite(s.height_m) ? +s.height_m : 20, power_dbm: isFinite(power) ? +power : state.radio.default_eirp_dbm,
           color: /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : SITE_COLORS[state.sites.length % SITE_COLORS.length],
+          antenna: s.antenna ? makeAntenna(s.antenna, s.antenna_model) : null,
+          antenna_model: Object.hasOwn(ANTENNA_MODELS, s.antenna_model) ? s.antenna_model : null,
         });
         n++;
       }
       if (j.radio && confirm('Le fichier contient aussi des paramètres radio. Les appliquer ?')) { state.radio = { ...DEFAULT_RADIO, ...j.radio }; loadRadioForm(); }
+      applyAntennaModels();
       save(); state.sites.forEach(syncMarker); renderSites();
       toast(`${n} site(s) importé(s).`, 'ok');
       if (n) map.fitBounds(L.latLngBounds(state.sites.map(s => [s.lat, s.lon])).pad(0.2));
@@ -284,7 +376,7 @@
       rx = rxPoint;
     }
     const hr = num($('#link-rx-h'));
-    const body = { ...radioParams(), tx: { lat: tx.lat, lon: tx.lon, height_m: tx.height_m }, rx: { ...rx, height_m: hr }, eirp_dbm: tx.eirp_dbm, include_profile: true };
+    const body = { ...radioParams(), tx: { lat: tx.lat, lon: tx.lon, height_m: tx.height_m }, rx: { ...rx, height_m: hr }, ...txParams(tx), include_profile: true };
     const btn = $('#btn-link');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Calcul…';
@@ -292,7 +384,7 @@
       const j = await (await api('/v1/p2p', { method: 'POST', body: JSON.stringify(body) })).json();
       linkLine?.remove();
       linkLine = L.polyline(greatCircle(tx, rx, 64), { color: tx.color, weight: 3, opacity: 0.85, dashArray: '6 4' }).addTo(map);
-      profile = { elev: j.profile.elevations_m, step: j.profile.step_m, ht: tx.height_m, hr, f: state.radio.frequency_mhz, tx, rx };
+      profile = { elev: j.profile.elevations_m, top: j.profile.obstacles_m, step: j.profile.step_m, ht: tx.height_m, hr, f: body.frequency_mhz, clutter: body.clutter_height_m, tx, rx };
       const clr = fresnelClearance(profile);
       renderLinkResult(j, tx, clr);
       openProfile();
@@ -309,7 +401,7 @@
     const [gLabel, gCls] = GEOM[j.path_geometry] || [j.path_geometry, ''];
     const fCls = clr.min >= 0.6 ? 'ok' : clr.min >= 0 ? 'warn' : 'bad';
     const head = j.rx_power_dbm != null
-      ? `<div class="muted">Puissance reçue</div><div class="v">${fmt(j.rx_power_dbm)} dBm</div><div class="muted">PIRE ${fmt(tx.eirp_dbm)} dBm · gain RX ${fmt(state.radio.rx_gain_dbi)} dBi</div>`
+      ? `<div class="muted">Puissance reçue</div><div class="v">${fmt(j.rx_power_dbm)} dBm</div><div class="muted">PIRE max ${fmt(eirp(tx))} dBm · gain RX ${fmt(state.radio.rx_gain_dbi)} dBi</div>`
       : `<div class="muted">Affaiblissement</div><div class="v">${fmt(j.path_loss_db)} dB</div>`;
     $('#link-result').innerHTML = `
       <div class="result">
@@ -320,6 +412,8 @@
           <tr><td>Affaiblissement ITM</td><td>${fmt(j.path_loss_db)} dB</td></tr>
           <tr><td>Espace libre</td><td>${fmt(j.free_space_loss_db)} dB</td></tr>
           <tr><td>Pertes en excès</td><td>${fmt(j.excess_loss_db)} dB</td></tr>
+          <tr><td>Angle de départ</td><td>${fmt(j.departure_angle_deg)}°</td></tr>
+          ${j.tx_antenna_attenuation_db != null ? `<tr><td>Atténuation antenne TX</td><td>${fmt(j.tx_antenna_attenuation_db)} dB</td></tr>` : ''}
           <tr><td>Champ</td><td>${fmt(j.field_strength_dbuvm)} dBµV/m</td></tr>
           <tr><td>Géométrie du trajet</td><td><span class="badge ${gCls}">${gLabel}</span></td></tr>
           <tr><td>Dégagement Fresnel min.</td><td><span class="badge ${fCls}">${clr.min < 0 ? 'Obstrué' : fmt(clr.min * 100, 0) + ' % F1'}</span></td></tr>
@@ -349,15 +443,17 @@
   function profileSeries(p) {
     const n = p.elev.length - 1, D = n * p.step, lambda = 299.792458 / p.f;
     const z0 = p.elev[0] + p.ht, z1 = p.elev[n] + p.hr;
-    const xs = [], ter = [], los = [], r1 = [];
+    const xs = [], sol = [], ter = [], los = [], r1 = [];
     for (let i = 0; i <= n; i++) {
       const x = i * p.step;
       xs.push(x);
-      ter.push(p.elev[i] + x * (D - x) / (2 * RE_EFF));
+      const bulge = x * (D - x) / (2 * RE_EFF);
+      sol.push(p.elev[i] + bulge);
+      ter.push(p.top[i] + bulge);
       los.push(z0 + (z1 - z0) * x / D);
       r1.push(Math.sqrt(lambda * x * (D - x) / D));
     }
-    return { xs, ter, los, r1, D, n };
+    return { xs, sol, ter, los, r1, D, n };
   }
   function fresnelClearance(p) {
     const s = profileSeries(p);
@@ -398,7 +494,7 @@
     const pad = { l: 52, r: 14, t: 10, b: 26 };
     let ymin = Infinity, ymax = -Infinity;
     for (let i = 0; i <= s.n; i++) {
-      ymin = Math.min(ymin, s.ter[i], s.los[i] - s.r1[i]);
+      ymin = Math.min(ymin, s.sol[i], s.los[i] - s.r1[i]);
       ymax = Math.max(ymax, s.ter[i], s.los[i] + s.r1[i]);
     }
     const span = Math.max(ymax - ymin, 10);
@@ -423,11 +519,13 @@
     for (let i = s.n; i >= 0; i--) ctx.lineTo(X(s.xs[i]), Y(s.los[i] - s.r1[i]));
     ctx.closePath(); ctx.fillStyle = 'rgba(37,99,235,.10)'; ctx.fill();
     ctx.strokeStyle = 'rgba(37,99,235,.45)'; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
-    // terrain
-    ctx.beginPath(); ctx.moveTo(X(0), H - pad.b);
-    for (let i = 0; i <= s.n; i++) ctx.lineTo(X(s.xs[i]), Y(s.ter[i]));
-    ctx.lineTo(X(s.D), H - pad.b); ctx.closePath();
-    ctx.fillStyle = '#c8b99a'; ctx.fill(); ctx.strokeStyle = '#8a7650'; ctx.stroke();
+    // sursol (vert), puis terrain par-dessus
+    for (const [ys, fill, line] of [...(profile.clutter ? [[s.ter, '#a9c99a', '#5b8a50']] : []), [s.sol, '#c8b99a', '#8a7650']]) {
+      ctx.beginPath(); ctx.moveTo(X(0), H - pad.b);
+      for (let i = 0; i <= s.n; i++) ctx.lineTo(X(s.xs[i]), Y(ys[i]));
+      ctx.lineTo(X(s.D), H - pad.b); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = line; ctx.stroke();
+    }
     // obstructions (terrain dans 60 % de F1)
     ctx.fillStyle = 'rgba(220,38,38,.75)';
     for (let i = 1; i < s.n; i++) {
@@ -567,8 +665,12 @@
     const output = $('#cov-output').value, q = QUANTITIES[output];
     const body = {
       ...radioParams(), tx: { lat: site.lat, lon: site.lon, height_m: site.height_m }, rx_height_m: num($('#cov-rx-h')),
-      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, eirp_dbm: site.eirp_dbm, format: 'f32',
+      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, ...txParams(site), format: 'f32',
     };
+    // ITM sort de son domaine (horizon > 200 mrad) si une antenne est trop enfouie : 18 m au pas de 93 m.
+    const maxBuried = 18 * body.downsample;
+    const buried = body.clutter_height_m - Math.min(site.height_m, body.rx_height_m);
+    if (buried > maxBuried) toast(`Sursol ${fmt(buried, 0)} m au-dessus d'une antenne : hors du domaine d'ITM, résultat peu fiable sur terre. Gardez moins de ${maxBuried} m d'écart.`, 'error');
     covAbort = new AbortController();
     const btn = $('#btn-coverage'), t0 = performance.now();
     btn.disabled = true;
@@ -584,7 +686,7 @@
       let min = Infinity, max = -Infinity;
       for (const v of data) if (v === v) { if (v < min) min = v; if (v > max) max = v; }
       const ly = {
-        id: uid(), name: `${site.name} · ${fmt(state.radio.frequency_mhz, 1)} MHz · ${body.radius_km} km${body.downsample > 1 ? ' · aperçu ×' + body.downsample : ''}`, site: site.name, color: site.color,
+        id: uid(), name: `${site.name} · ${fmt(state.radio.frequency_mhz, 1)} MHz · ${body.radius_km} km${site.antenna && output !== 'path_loss' ? ` · ${site.antenna_model || 'antenne perso.'}${site.antenna.pattern === 'omni' ? '' : ` · az. ${fmt(site.antenna.azimuth_deg, 0)}°`}` : ''}${body.clutter_height_m ? ` · sursol ${body.clutter_height_m} m` : ''}${body.downsample > 1 ? ' · aperçu ×' + body.downsample : ''}`, site: site.name, color: site.color,
         req: body, quantity: output, unit: q.unit, bounds: { west, south, east, north }, width: W, height: H, data,
         weak: q.weak, strong: q.strong, opacity: 0.7, visible: true, min, max, stats, secs: (performance.now() - t0) / 1000,
       };
@@ -703,9 +805,10 @@
   // ---------------------------------------------------------------- paramètres radio
   const RF = { '#p-freq': 'frequency_mhz', '#p-pol': 'polarization', '#p-climate': 'climate', '#p-eps': 'epsilon', '#p-sigma': 'sigma',
     '#p-n0': 'n0', '#p-mdvar': 'mdvar', '#p-time': 'time', '#p-location': 'location', '#p-situation': 'situation',
-    '#p-rxgain': 'rx_gain_dbi', '#p-eirp': 'default_eirp_dbm' };
+    '#p-rxgain': 'rx_gain_dbi', '#p-eirp': 'default_eirp_dbm', '#p-clutter': 'clutter_height_m' };
   $('#band-preset').innerHTML = '<option value="">— Choisir —</option>' + BANDS.map((b, i) => `<option value="${i}">${b[0]}</option>`).join('');
   function loadRadioForm() {
+    applyAntennaModels(); save(); renderSites();
     for (const [sel, k] of Object.entries(RF)) $(sel).value = state.radio[k];
     const g = `${state.radio.epsilon},${state.radio.sigma}`;
     $('#ground-preset').value = [...$('#ground-preset').options].some(o => o.value === g) ? g : 'custom';
@@ -718,7 +821,7 @@
       const v = el.tagName === 'SELECT' && k !== 'mdvar' ? el.value : parseFloat(el.value);
       if (typeof v === 'number' && !isFinite(v)) { el.value = state.radio[k]; return; }
       state.radio[k] = v;
-      save(); loadRadioForm();
+      loadRadioForm();
     });
   }
   $('#band-preset').addEventListener('change', e => {
@@ -726,15 +829,15 @@
     if (!b) return;
     state.radio.frequency_mhz = b[1];
     state.radio.polarization = b[2] || 'vertical';
-    save(); loadRadioForm();
+    loadRadioForm();
   });
   $('#ground-preset').addEventListener('change', e => {
     if (e.target.value === 'custom') return;
     const [eps, sig] = e.target.value.split(',').map(Number);
     state.radio.epsilon = eps; state.radio.sigma = sig;
-    save(); loadRadioForm();
+    loadRadioForm();
   });
-  $('#btn-reset-radio').addEventListener('click', () => { state.radio = { ...DEFAULT_RADIO }; save(); loadRadioForm(); });
+  $('#btn-reset-radio').addEventListener('click', () => { state.radio = { ...DEFAULT_RADIO }; loadRadioForm(); });
 
   // ---------------------------------------------------------------- démarrage
   loadRadioForm();

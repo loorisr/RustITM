@@ -106,8 +106,22 @@ To pre-fill a local folder with the AWS CLI: `aws s3 sync --no-sign-request s3:/
 | `sigma` | `0.005` | Ground conductivity (S/m) |
 | `mdvar` | `12` | Mode of variability: 0 single message, 1 accidental, 2 mobile, 3 broadcast; +10 removes location variability, +20 removes situation variability |
 | `time`, `location`, `situation` | `50` | Percentages (strictly between 0 and 100) |
+| `clutter_height_m` | `0` | Uniform ground clutter height (0–100 m) added to the terrain between the antennas; see [Things to know](#things-to-know) |
 | `eirp_dbm` | — | EIRP, needed for received power and field strength |
 | `rx_gain_dbi` | `0` | Receive antenna gain |
+| `tx_antenna` | — | Directional transmit antenna, see below. Absent = omnidirectional |
+
+`tx_antenna` is an object, e.g. `{"azimuth_deg": 120, "h_beamwidth_deg": 65, "downtilt_deg": 3}`:
+
+| Field | Default | |
+|---|---|---|
+| `azimuth_deg` | *required* | Main-lobe bearing, degrees from north (0–360); no effect with `omni` |
+| `pattern` | `directional` | `directional` (one lobe), `bidirectional` (two opposite lobes, e.g. a horizontal dipole) or `omni` (all azimuths, only the vertical beamwidth counts, e.g. a vertical) |
+| `h_beamwidth_deg`, `v_beamwidth_deg` | `65` | −3 dB beamwidths (1–180°) |
+| `front_back_db` | `30` | Front-to-back ratio, i.e. maximum attenuation in any direction (0–60 dB) |
+| `downtilt_deg` | `0` | Tilt, positive downwards (−90 to 90°) |
+
+The pattern is the 3GPP TR 38.901 formula, `min(12·(Δaz/h)² + 12·(Δel/v)², front_back)`, with each term capped at `front_back_db`. `eirp_dbm` is then the EIRP on the main axis. The attenuation is applied to received power and field strength, never to `path_loss`. The elevation angle is the path's real departure angle: towards the receiver in line of sight, otherwise towards the obstacle on the horizon.
 
 ### `POST /v1/p2p`: point-to-point link
 
@@ -119,13 +133,13 @@ curl -X POST localhost:8080/v1/p2p -H 'content-type: application/json' -d '{
 }'
 ```
 
-The response contains `path_loss_db` (basic transmission loss), `free_space_loss_db`, `excess_loss_db`, `rx_power_dbm`, `field_strength_dbuvm`, `distance_km`, `bearing_deg` and `tx_ground_m` / `rx_ground_m`, plus `missing_tiles` (DEM tiles read as 0 m, if any), and:
+The response contains `path_loss_db` (basic transmission loss), `free_space_loss_db`, `excess_loss_db`, `rx_power_dbm`, `field_strength_dbuvm`, `distance_km`, `bearing_deg`, `departure_angle_deg`, `tx_antenna_attenuation_db` (with `tx_antenna` only) and `tx_ground_m` / `rx_ground_m`, plus `missing_tiles` (DEM tiles read as 0 m, if any), and:
 
 - `mode`: the region of ITM's reference curve (`line_of_sight`, `diffraction`, `troposcatter`), exactly as in the NTIA reference;
 - `path_geometry`: the actual path geometry over the terrain (`line_of_sight`, `single_horizon`, `double_horizon`). The two can differ: ITM can stay in its "LOS" region on an obstructed path;
 - `warnings`: NTIA warning flags and descriptions;
 - `intermediate`: Δh, effective heights, horizons, Ns;
-- `profile`, optional (step and elevations).
+- `profile`, optional: `step_m`, `elevations_m` (DEM) and `obstacles_m` (the profile used by ITM, clutter included).
 
 Out-of-range input returns HTTP 422 with the NTIA error code (`itm_code`).
 
@@ -182,7 +196,7 @@ Both responses list `missing_tiles` when the DEM lacked some tiles.
 
 The UI is served at `/`. It is plain JavaScript with no build step, and Leaflet 1.9.4 is embedded in the binary (BSD-2 licence, `web/vendor/leaflet/LICENSE`).
 
-- **Sites**: add by clicking on the map, move by drag-and-drop. Each site has a name, height, EIRP and colour. Sites are saved in the browser, with JSON import/export.
+- **Sites**: add by clicking on the map, move by drag-and-drop. Each site has a name, height, power, colour and optional antenna, whose beam is drawn on the map. The antenna is picked from a list (dipole, verticals, HB9CV, 3 to 15-element Yagis, log-periodic, patch, sector panels, dish) or customised. The models use typical free-space beamwidths, not manufacturer data; dipole, HB9CV, Yagi and log-periodic shapes follow the chosen polarization. The UI sends EIRP = power + antenna gain (typical value, editable; 0 dBi without an antenna), so cable losses must be deducted from the power. With the API, `eirp_dbm` must already include the gain. Sites are saved in the browser, with JSON import/export.
 - **Link**: a transmitter to a point on the map or to another site; shortcut: <kbd>Shift</kbd> + click. Results show received power, field strength, losses, path geometry, ITM mode and warnings. A **terrain profile** shows the curved earth (k = 4/3), the line of sight, the first Fresnel zone, and obstacles that intrude into 60% of F1. Hovering over the profile moves a cursor along the path on the map.
 - **Coverage**: native grid or ×2/×4 preview, exact, quasi-exact or fast ITM, with a cost estimate before you run it. Layers can be stacked. Each layer has its own opacity and colour range (changed without recalculating, since colouring happens in the browser), and exports to GeoTIFF or PNG.
 - **Radio**: band presets (PMR446, LoRa, marine VHF, GSM, Wi-Fi…), ground types, climate and advanced ITM parameters.
@@ -208,6 +222,8 @@ Signal-Server reads the same DEM differently: **nearest pixel**, no interpolatio
 ## Things to know
 
 - **GLO-90 is a surface model (DSM)**: it includes buildings and tree canopy. In towns or forests, a receive antenna "on the ground" is actually sitting on the rooftops or treetops. Antenna heights are relative to that surface.
+- **Clutter** (`clutter_height_m`) is one height for the whole map, not land-cover data. It raises every profile point except the foot of both antennas and water (seas and lakes, which Copernicus flattens: neighbouring points within 1 mm); antenna heights stay relative to the DEM. Links with clutter always use the 3″ (93 m) step of the coverage grid and ignore `profile_step_m` and `PROFILE_STEP_M`: the clear space around an antenna is one step, so the loss would otherwise depend on the step. Because GLO-90 already includes part of the buildings and trees, a full canopy height counts them twice: use it for what the DEM misses. An antenna lower than the clutter is strongly obstructed. Keep the clutter less than about 18 m above the lower antenna: beyond that the horizon angle exceeds ITM's 200 mrad limit at the 93 m step (the margin grows with `downsample`), and the map shows artefacts (rings, absurd losses). The web UI warns about it.
+- **Directional antennas** use an idealised pattern (one lobe, two opposite lobes or omnidirectional in azimuth): no side lobes or nulls, and no manufacturer files. Only the transmitter can be directional; for a multi-sector site, create one site per sector. In coverage maps, the first 2 steps (about 185 m) use the departure angle of step 2.
 - Elevations are relative to the EGM2008 geoid, which suits ITM.
 - The output grid follows the transmitter's latitude band. A coverage area that crosses 50°, 60°… latitude keeps the longitude step of the transmitter's band.
 - ITM's validity range: 20 MHz–20 GHz, 1–2000 km, antennas from 0.5 to 3000 m. Below 1 km ITM raises a warning and results are unreliable. In coverage maps, the first 2 steps reuse the value of the 3rd.
