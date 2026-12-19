@@ -10,7 +10,7 @@
 > - the Docker image (amd64) was built and run locally: health check, web UI, point-to-point and coverage requests all work;
 > - the web UI ran in a headless browser with no JavaScript errors.
 >
-> What has **not** been checked: results against field measurements, and the arm64 image, which is only built by the release workflow.
+> What has **not** been checked: results against field measurements.
 
 A Rust HTTP API for radio propagation calculations, using the **ITM (Longley-Rice)** model and the **Copernicus GLO-90** digital elevation model (DEM).
 
@@ -18,7 +18,7 @@ A Rust HTTP API for radio propagation calculations, using the **ITM (Longley-Ric
 - **Copernicus GLO-90**: COG tiles are read in pure Rust, without GDAL. Tiles come from a local folder and/or are downloaded automatically from the public AWS bucket, with a disk cache and an in-memory LRU cache.
 - **Coverage maps built from point-to-point radials**: ITM's statistical "area" mode is not used. Every pixel gets a real P2P calculation over the actual terrain, as in SPLAT!/Signal-Server. The output grid is **the native GLO-90 grid**: each coverage pixel is one DEM pixel. Output as PNG, GeoTIFF, JSON or raw float32.
 - **Web UI embedded in the binary**, at `http://localhost:8080/`: site management, links with a terrain profile and Fresnel zone, and stackable coverage layers.
-- **Static multi-architecture Docker image** (amd64/arm64), published to GHCR by GitHub Actions.
+- **Static Docker image** (amd64), published to GHCR by GitHub Actions.
 
 Note: the web UI, API error messages, log lines and code comments are in French.
 
@@ -206,7 +206,7 @@ The UI fetches coverage in the `f32` format and reprojects it row by row to Web 
 
 ## Publishing
 
-- `.github/workflows/release.yml`: builds a multi-arch `linux/amd64,linux/arm64` image and pushes it to `ghcr.io/<owner>/<repo>`. Pushes to `main` produce the `edge` tag; tags `vX.Y.Z` produce `X.Y.Z`, `X.Y` and `latest`. The arm64 build runs under QEMU emulation: it is slower (roughly 10–30 min), but needs no cross-compiler.
+- `.github/workflows/release.yml`: builds a `linux/amd64` image and pushes it to `ghcr.io/<owner>/<repo>`. Pushes to `main` produce the `edge` tag; tags `vX.Y.Z` produce `X.Y.Z`, `X.Y` and `latest`.
 
 To publish: push the repository to GitHub, then `git tag v0.2.0 && git push --tags`. The GHCR package is private by default; make it public in its *Package settings* if needed.
 
