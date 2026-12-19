@@ -206,7 +206,7 @@ The UI fetches coverage in the `f32` format and reprojects it row by row to Web 
 
 ## Publishing
 
-- `.github/workflows/release.yml`: builds a `linux/amd64` image and pushes it to `ghcr.io/<owner>/<repo>`. Pushes to `main` produce the `edge` tag; tags `vX.Y.Z` produce `X.Y.Z`, `X.Y` and `latest`.
+- `.github/workflows/release.yml`: builds a `linux/amd64` image and pushes it to `ghcr.io/<owner>/<repo>`. Pushes to `main` and tags `vX.Y.Z` both update `latest`; tags also produce `X.Y.Z` and `X.Y`.
 
 To publish: push the repository to GitHub, then `git tag v0.2.0 && git push --tags`. The GHCR package is private by default; make it public in its *Package settings* if needed.
 
