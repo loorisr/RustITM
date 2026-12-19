@@ -204,9 +204,8 @@ The UI is served at `/`. It is plain JavaScript with no build step, and Leaflet 
 
 The UI fetches coverage in the `f32` format and reprojects it row by row to Web Mercator in the browser, so it lines up exactly under Leaflet. The PNG export button writes a separate EPSG:4326 image (rows linear in latitude) plus a `.pgw` world file; GeoTIFF files are also EPSG:4326.
 
-## CI / publishing
+## Publishing
 
-- `.github/workflows/ci.yml`: `fmt`, `clippy -D warnings`, the tests (including reading real GDAL-written COGs) and a JavaScript syntax check. It then builds the amd64 image and smoke-tests it (`/health`, `/v1/info`, UI, P2P, Docker health check).
 - `.github/workflows/release.yml`: builds a multi-arch `linux/amd64,linux/arm64` image and pushes it to `ghcr.io/<owner>/<repo>`. Pushes to `main` produce the `edge` tag; tags `vX.Y.Z` produce `X.Y.Z`, `X.Y` and `latest`. The arm64 build runs under QEMU emulation: it is slower (roughly 10–30 min), but needs no cross-compiler.
 
 To publish: push the repository to GitHub, then `git tag v0.2.0 && git push --tags`. The GHCR package is private by default; make it public in its *Package settings* if needed.
@@ -237,6 +236,8 @@ cargo test                                   # NTIA cases, geometry, DEM, simula
 pip install rasterio && python3 scripts/make_tiles.py /tmp/tiles
 ITM_TEST_TILES=/tmp/tiles cargo test
 cargo run --release -p itm --example bench   # cost of one ITM call
+# response times of running itm-api and splat-API servers (100 km map, fast mode):
+python3 scripts/bench_http.py http://localhost:8080 http://localhost:8000
 ```
 
 ## Licences
