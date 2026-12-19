@@ -73,43 +73,12 @@ Les deux projets ont été écrits par une IA et ne sont pas validés par des me
 
 ## itm-api et l'AVX2
 
-itm-api peut utiliser l'AVX2, mais pas en changeant seulement les options de compilation.
+Les temps ci-dessus datent d'avant le calcul par paquets. Depuis, le mode rapide
+(`fast` ≥ 2) calcule Longley-Rice et la variabilité par paquets, en `f32` et en AVX2 quand le
+processeur le permet (détection à l'exécution, une seule image Docker). Il est environ deux fois
+plus rapide ; la comparaison avec Signal-Server n'a pas été refaite. Détails et précision :
+[FAST_MODE.md](FAST_MODE.md).
 
-Aujourd'hui, le binaire est compilé pour un x86-64 générique (SSE2) : aucun `target-cpu`, aucune
-instruction SIMD explicite. Activer l'AVX2 à la compilation ne change rien au mode rapide (une
-seule exécution par cible, 1 thread, carte de Chambéry) :
-
-| `-C target-cpu` | Exact | `fast: 50` |
-|---|---:|---:|
-| `x86-64` (actuel) | 12,13 s | 4,39 s |
-| `x86-64-v3` (AVX2, FMA) | 14,16 s | 4,34 s |
-| `native` | 14,18 s | 4,32 s |
-
-Le mode exact est même plus lent sur cette mesure. L'écart n'a pas été analysé.
-
-Le compilateur ne vectorise pas ce code tout seul. En mode rapide, presque tout le temps restant
-est passé dans Longley-Rice et la variabilité : environ 1 µs par pixel (4,47 M appels, soit
-environ 4,4 s sur un thread). Ce calcul se fait pixel par pixel, avec des branches (choix du mode
-de propagation) et des appels à `exp`, `ln`, `sqrt` ou `atan`, que le compilateur ne regroupe pas
-en instructions SIMD.
-
-Signal-Server gagne son facteur 1,9 en réécrivant ce calcul (`lrprop`) pour traiter 8 pixels à la
-fois, avec des intrinsèques AVX2 et les fonctions vectorielles de la glibc (`libmvec`). Pour faire
-de même dans itm-api, il faudrait :
-
-1. **Regrouper les pixels** : en mode rapide, évaluer les points d'une radiale par paquets de 8
-   (ou 4 en `f64`, la largeur d'un registre AVX2), avec les données rangées par champ et non par
-   pixel.
-2. **Écrire le calcul en SIMD** : avec `std::arch` (intrinsèques AVX2) ou une bibliothèque comme
-   `wide`, et traiter les branches par masques (calculer les deux cas et choisir).
-3. **Fournir des fonctions mathématiques vectorielles** : Rust n'a pas d'équivalent de `libmvec`,
-   et l'image statique (musl) non plus. Il faudrait des approximations polynomiales (ou un portage
-   de SLEEF). Les résultats ne seraient plus identiques au bit près au code NTIA, ce qui est
-   acceptable en mode rapide seulement ; le mode exact garderait le code de référence.
-4. **Choisir le code à l'exécution** : détecter l'AVX2 avec `is_x86_feature_detected!` (ou le
-   crate `multiversion`) et garder le code scalaire sinon, pour que l'image Docker générique reste
-   utilisable sur tous les x86-64. Signal-Server publie à la place une image distincte pour le
-   N100.
-
-Gain possible : s'approcher des 2,4 s de Signal-Server sur un thread, contre 4,4 s aujourd'hui.
-Ce gain n'a pas été mesuré.
+Changer seulement `-C target-cpu` (`x86-64-v3`, `native`) n'apportait rien au mode rapide et
+ralentissait le mode exact : le compilateur ne vectorise pas le code de référence, plein de
+branches et d'appels à `exp`, `ln` ou `pow`.
