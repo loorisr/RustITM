@@ -36,8 +36,8 @@ interpolation bilinéaire dans itm-api). Aucune des deux lectures n'est plus jus
 | Point à point | Non | Oui : affaiblissement, profil de terrain, zone de Fresnel |
 | Sortie des cartes | GeoTIFF RGBA colorisé (une image, pas de valeurs) | PNG, GeoTIFF, JSON ou float32 brut (les vraies valeurs en dB) |
 | Modèles | 13 (ITM, ITWOM, Hata, COST…) | NTIA ITM v1.3 seulement, en `double` |
-| Diagrammes d'antenne `.az`/`.el` | Oui | Non |
-| Hauteur de sursol (clutter) | Oui | Non |
+| Antenne directive | Oui, fichiers `.az`/`.el` | Oui, paramétrique (`tx_antenna`), sans fichiers |
+| Hauteur de sursol (clutter) | Oui | Oui (`clutter_height_m`, uniforme) |
 | MNE à 30 m (GLO-30) | Oui (`high_resolution`) | Non, GLO-90 seulement |
 | Plusieurs couches de couverture | Non vérifié | Oui |
 | Rayon maximal par défaut | 100 km | 150 km |
@@ -59,14 +59,14 @@ Pour splat-API, il faut ajouter le lancement d'un processus par requête et l'é
 ## Lequel choisir
 
 - **splat-API** pour du Meshtastic (son API est celle du Site Planner), si on a besoin de
-  diagrammes d'antenne, de sursol ou du MNE à 30 m, ou pour un serveur sur une petite machine :
+  diagrammes d'antenne mesurés (`.az`/`.el`) ou du MNE à 30 m, ou pour un serveur sur une petite machine :
   sur un Intel N100 à 4 cœurs, le `-fast` de Signal-Server est environ 1,9× plus rapide par cœur.
 - **itm-api** pour étudier des liens point à point (profil, Fresnel), pour récupérer les valeurs
   numériques des cartes et les traiter ailleurs, ou pour un déploiement simple : un binaire, une
   image Docker `FROM scratch`, rien d'autre à installer.
 
 S'il ne faut en garder qu'un : itm-api pour de la planification radio générale, parce que le point
-à point et les vraies valeurs manquent à splat-API ; splat-API si l'antenne directive ou la
+à point et les vraies valeurs manquent à splat-API ; splat-API si les diagrammes d'antenne réels ou la
 compatibilité Meshtastic comptent.
 
 Les deux projets ont été écrits par une IA et ne sont pas validés par des mesures sur le terrain.

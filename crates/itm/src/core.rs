@@ -81,6 +81,8 @@ pub struct QuickPflOut {
     pub d_m: f64,
     /// Distances d'horizon brutes issues du profil (avant ajustements de QuickPfl)
     pub terrain_d_hzn_m: [f64; 2],
+    /// Angles d'horizon sur le profil réel (rad), vers l'autre antenne en vue directe
+    pub terrain_theta_hzn: [f64; 2],
 }
 
 /// Régression linéaire sur le profil entre `d_start` et `d_end` (`LinearLeastSquaresFit`).
@@ -344,7 +346,7 @@ pub(crate) fn quick_pfl_finish<F: Fn(f64, f64) -> (f64, f64)>(
     lls: F,
 ) -> QuickPflOut {
     let (mut theta, mut d_hzn) = horizons;
-    let terrain_d_hzn_m = d_hzn;
+    let (terrain_theta_hzn, terrain_d_hzn_m) = horizons;
     let mut h_e = [0.0; 2];
 
     if d_hzn[0] + d_hzn[1] > 1.5 * d {
@@ -382,6 +384,7 @@ pub(crate) fn quick_pfl_finish<F: Fn(f64, f64) -> (f64, f64)>(
         delta_h_m: delta_h,
         d_m: d,
         terrain_d_hzn_m,
+        terrain_theta_hzn,
     }
 }
 

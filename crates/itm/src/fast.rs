@@ -21,7 +21,9 @@ use crate::core::{
     compute_delta_h_hinted, fdim, find_horizons, quick_pfl_finish, DeltaHHint, QuickPflOut,
 };
 use crate::Warnings;
-use crate::{finish, ground_impedance, refractivity, validate, ItmError, P2pParams, P2pResult};
+use crate::{
+    finish, ground_impedance, raise_clutter, refractivity, validate, ItmError, P2pParams, P2pResult,
+};
 
 /// Pas des ancres de Δh par défaut, comme Signal-Server (`-fast` = `-fast 50`). Sur une carte
 /// de 100 km dans les Alpes : 2,85× plus rapide que le mode exact sur un thread, 99,72 % des
@@ -37,7 +39,10 @@ pub struct FastRadial<'a> {
     p: P2pParams,
     w0: Warnings,
     z_g: Complex,
-    z: &'a [f64],
+    /// Sol nu, qui sert au pied du récepteur
+    ground: &'a [f64],
+    /// Profil avec sursol ; le point récepteur est ramené à `ground` le temps d'un calcul
+    z: Vec<f64>,
     xi: f64,
     stride: usize,
     /// `s0[i]` = Σ z[j], `s1[i]` = Σ j·z[j], pour j < i
@@ -58,14 +63,21 @@ pub struct FastRadial<'a> {
 }
 
 impl<'a> FastRadial<'a> {
-    /// `z` : profil complet de la radiale (émetteur en 0), au pas `xi` (m). `stride` : pas des
-    /// ancres de Δh (≥ 1).
-    pub fn new(p: &P2pParams, z: &'a [f64], xi: f64, stride: u32) -> Result<Self, ItmError> {
+    /// `ground` : profil complet de la radiale (émetteur en 0), au pas `xi` (m). `stride` : pas
+    /// des ancres de Δh (≥ 1). `clutter_m` : sursol, voir [`raise_clutter`] (0 = aucun).
+    pub fn new(
+        p: &P2pParams,
+        ground: &'a [f64],
+        xi: f64,
+        stride: u32,
+        clutter_m: f64,
+    ) -> Result<Self, ItmError> {
         let mut w0 = Warnings::default();
         validate(p, &mut w0)?;
-        if z.len() < 2 || xi.is_nan() || xi <= 0.0 {
+        if ground.len() < 2 || xi.is_nan() || xi <= 0.0 {
             return Err(ItmError::PathDistance);
         }
+        let z = raise_clutter(ground, clutter_m);
         let n = z.len();
         let mut s0 = Vec::with_capacity(n + 1);
         let mut s1 = Vec::with_capacity(n + 1);
@@ -86,6 +98,7 @@ impl<'a> FastRadial<'a> {
             p: *p,
             w0,
             z_g: ground_impedance(p),
+            ground,
             z,
             xi,
             stride,
@@ -112,13 +125,19 @@ impl<'a> FastRadial<'a> {
     #[inline]
     fn h_sys(&self, np: usize) -> f64 {
         let p10 = (0.1 * np as f64) as usize;
-        (self.s0[np - p10 + 1] - self.s0[p10]) / (np - 2 * p10 + 1) as f64
+        // Trajet court : le point récepteur, sans sursol, entre dans la moyenne.
+        let top = if p10 == 0 {
+            self.s0[np] + self.ground[np]
+        } else {
+            self.s0[np - p10 + 1]
+        };
+        (top - self.s0[p10]) / (np - 2 * p10 + 1) as f64
     }
 
     /// `LinearLeastSquaresFit` sur `z[0..=np]`, par sommes préfixées.
     #[inline]
     fn lls(&self, np: usize, d_start: f64, d_end: f64) -> (f64, f64) {
-        let (z, xi) = (self.z, self.xi);
+        let (z, xi) = (&self.z, self.xi);
         let np_i = np as i64;
         let mut i_start = fdim(d_start / xi, 0.0) as i64;
         let mut i_end = np_i - fdim(np as f64, d_end / xi) as i64;
@@ -187,11 +206,11 @@ impl<'a> FastRadial<'a> {
     /// Horizons (angles, distances) du sous-profil `[0..=np]` pour le rayon effectif `a_e` ;
     /// même convention que [`find_horizons`].
     fn horizons(&mut self, np: usize, a_e: f64) -> ([f64; 2], [f64; 2]) {
-        let (z, xi) = (self.z, self.xi);
+        let xi = self.xi;
         let h = [self.p.h_tx_m, self.p.h_rx_m];
         let d = np as f64 * xi;
-        let z_tx = z[0] + h[0];
-        let z_rx = z[np] + h[1];
+        let z_tx = self.z[0] + h[0];
+        let z_rx = self.z[np] + h[1];
         let mut theta = [
             (z_rx - z_tx) / d - d / (2.0 * a_e),
             -(z_rx - z_tx) / d - d / (2.0 * a_e),
@@ -201,6 +220,7 @@ impl<'a> FastRadial<'a> {
             return (theta, d_hzn);
         }
         self.advance(np, 0.5 / a_e);
+        let z = &self.z;
         let n = self.hull.len();
         let x = |m: usize| self.hull[m] as f64 * xi;
         let y = |m: usize| self.hull_y[m];
@@ -253,6 +273,7 @@ impl<'a> FastRadial<'a> {
         if let Some(v) = self.anchors.get(slot).filter(|v| !v.is_nan()) {
             return *v;
         }
+        let raised = std::mem::replace(&mut self.z[m], self.ground[m]);
         let z = &self.z[..=m];
         let h = [self.p.h_tx_m, self.p.h_rx_m];
         let (gamma_e, _) = refractivity(self.p.n0, self.h_sys(m));
@@ -261,6 +282,7 @@ impl<'a> FastRadial<'a> {
         let d_start = (15.0 * h[0]).min(0.1 * d_hzn[0]);
         let d_end = d - (15.0 * h[1]).min(0.1 * d_hzn[1]);
         let v = compute_delta_h_hinted(z, self.xi, d_start, d_end, Some(&mut self.anchor_hint));
+        self.z[m] = raised;
         if let Some(s) = self.anchors.get_mut(slot) {
             *s = v;
         }
@@ -272,8 +294,33 @@ impl<'a> FastRadial<'a> {
         if k == 0 || k >= self.z.len() {
             return Err(ItmError::PathDistance);
         }
+        // Avant d'ôter le sursol du point k, qui est intérieur au trajet de l'ancre suivante.
+        let anchored = self.anchored_delta_h(k);
+        let raised = std::mem::replace(&mut self.z[k], self.ground[k]);
+        let r = self.loss_at(k, anchored);
+        self.z[k] = raised;
+        r
+    }
+
+    /// Δh interpolé entre les ancres qui encadrent `np` ; `None` : à calculer exactement.
+    fn anchored_delta_h(&mut self, np: usize) -> Option<f64> {
+        let s = self.stride;
+        if s <= 1 || np <= s {
+            return None;
+        }
+        let a = np / s * s;
+        let va = self.anchor(a);
+        if a == np {
+            return Some(va);
+        }
+        let b = (a + s).min(self.z.len() - 1);
+        let vb = self.anchor(b);
+        Some(va + (vb - va) * (np - a) as f64 / (b - a) as f64)
+    }
+
+    fn loss_at(&mut self, np: usize, anchored: Option<f64>) -> Result<P2pResult, ItmError> {
         let p = self.p;
-        let (xi, np) = (self.xi, k);
+        let xi = self.xi;
         let h = [p.h_tx_m, p.h_rx_m];
         let (gamma_e, n_s) = refractivity(p.n0, self.h_sys(np));
         let a_e = 1.0 / gamma_e;
@@ -282,17 +329,10 @@ impl<'a> FastRadial<'a> {
         let d_start = (15.0 * h[0]).min(0.1 * d_hzn[0]);
         let d_end = d - (15.0 * h[1]).min(0.1 * d_hzn[1]);
 
-        let s = self.stride;
-        let delta_h = if s <= 1 || np <= s {
-            compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, Some(&mut self.hint))
-        } else {
-            let a = np / s * s;
-            if a == np {
-                self.anchor(a)
-            } else {
-                let b = (a + s).min(self.z.len() - 1);
-                let (va, vb) = (self.anchor(a), self.anchor(b));
-                va + (vb - va) * (np - a) as f64 / (b - a) as f64
+        let delta_h = match anchored {
+            Some(v) => v,
+            None => {
+                compute_delta_h_hinted(&self.z[..=np], xi, d_start, d_end, Some(&mut self.hint))
             }
         };
 
@@ -462,7 +502,7 @@ mod tests {
         let p = params();
         let xi = 92.66;
         for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 1).unwrap();
+            let mut fr = FastRadial::new(&p, &z, xi, 1, 0.0).unwrap();
             for k in 2..z.len() {
                 let (gamma_e, _) = refractivity(p.n0, fr.h_sys(k));
                 let a_e = 1.0 / gamma_e;
@@ -491,11 +531,16 @@ mod tests {
     fn stride_1_close_to_exact() {
         let p = params();
         let xi = 92.66;
-        for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 1).unwrap();
+        for (z, clutter) in profiles()
+            .into_iter()
+            .flat_map(|z| [(z.clone(), 0.0), (z, 15.0)])
+        {
+            let mut fr = FastRadial::new(&p, &z, xi, 1, clutter).unwrap();
             for k in 2..z.len() {
                 let ra = fr.loss(k).unwrap();
-                let rb = p2p(&p, &z[..=k], xi).unwrap();
+                let mut raised = raise_clutter(&z[..=k], clutter);
+                raised[k] = z[k];
+                let rb = p2p(&p, &raised, xi).unwrap();
                 let (a, b) = (ra.loss_db, rb.loss_db);
                 assert!(
                     (a - b).abs() < 1e-6,
@@ -509,12 +554,19 @@ mod tests {
     }
 
     #[test]
+    fn clutter_skips_water() {
+        let ground = [300.0, 310.0, 230.5, 230.5, 230.5, 240.0, 241.0];
+        let want = [300.0, 325.0, 230.5, 230.5, 230.5, 255.0, 256.0];
+        assert_eq!(raise_clutter(&ground, 15.0), want);
+    }
+
+    #[test]
     fn stride_50_bounded_error() {
         let p = params();
         let xi = 92.66;
         let (mut n, mut within) = (0usize, 0usize);
         for z in profiles() {
-            let mut fr = FastRadial::new(&p, &z, xi, 50).unwrap();
+            let mut fr = FastRadial::new(&p, &z, xi, 50, 0.0).unwrap();
             // Pas irréguliers, comme en mode « nearest » (points sautés).
             let mut k = 2;
             while k < z.len() {

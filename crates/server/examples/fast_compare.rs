@@ -47,6 +47,8 @@ fn main() -> anyhow::Result<()> {
             f_mhz: 145.0,
             ..Default::default()
         },
+        clutter_m: 0.0,
+        antenna: None,
         max_radials: 7200,
         interp,
         fast,

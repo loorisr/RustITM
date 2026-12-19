@@ -149,10 +149,11 @@ static ASSETS: &[Asset] = &[
 fn serve_asset(path: &str) -> Response {
     match ASSETS.iter().find(|a| a.path == path) {
         Some(a) => {
-            let cache = if a.path == "index.html" {
-                "no-cache"
-            } else {
+            // Nos fichiers changent à chaque version : pas d'ancien script avec une page neuve.
+            let cache = if a.path.starts_with("vendor/") {
                 "public, max-age=3600"
+            } else {
+                "no-cache"
             };
             (
                 [
@@ -340,6 +341,12 @@ struct P2pResponse {
     path_geometry: &'static str,
     distance_km: f64,
     bearing_deg: f64,
+    /// Élévation du trajet au départ : vers le récepteur, ou vers l'horizon s'il est masqué
+    departure_angle_deg: f64,
+    /// Atténuation de l'antenne directive dans cette direction, déjà comptée dans la puissance
+    /// et le champ mais pas dans `path_loss_db`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx_antenna_attenuation_db: Option<f64>,
     tx_ground_m: f64,
     rx_ground_m: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,7 +371,10 @@ struct WarningsOut {
 #[derive(Serialize)]
 struct ProfileOut {
     step_m: f64,
+    /// Altitudes du MNE, sans le sursol
     elevations_m: Vec<f64>,
+    /// Profil utilisé par le calcul, sursol compris
+    obstacles_m: Vec<f64>,
 }
 
 async fn p2p(
@@ -382,6 +392,9 @@ async fn p2p(
     check_point(a, "tx")?;
     check_point(b, "rx")?;
     let params = req.itm.to_params(req.tx.height_m, req.rx.height_m)?;
+    if let Some(ant) = &req.budget.tx_antenna {
+        ant.validate()?;
+    }
     let d = geo::distance(a, b);
     if d < 100.0 {
         return Err(AppError::bad_request(
@@ -394,10 +407,15 @@ async fn p2p(
             st.limits.max_p2p_km
         )));
     }
-    let step = req
-        .profile_step_m
-        .unwrap_or(st.limits.profile_step_m)
-        .clamp(10.0, 1000.0);
+    // Avec du sursol, toujours le pas de la carte : le dégagement au pied des antennes fait un
+    // pas, donc la perte dépendrait du pas demandé (30 dB de plus à 10 m qu'à 93 m).
+    let step = if req.itm.clutter_height_m > 0.0 {
+        coverage::ARCSEC3_M
+    } else {
+        req.profile_step_m
+            .unwrap_or(st.limits.profile_step_m)
+            .clamp(10.0, 1000.0)
+    };
     let slot = work_slot(&st).await?;
     let dem = st.dem.clone();
     let max_tiles = st.limits.max_tiles;
@@ -406,16 +424,25 @@ async fn p2p(
         let _slot = slot;
         let ts = dem.tile_set_for_keys(geo::path_tile_keys(a, b), max_tiles)?;
         let (elev, real_step, dist) = geo::path_profile(&ts, a, b, step);
-        let r = itm::p2p(&params, &elev, real_step)?;
+        let mut raised = itm::raise_clutter(&elev, req.itm.clutter_height_m);
+        raised[elev.len() - 1] = elev[elev.len() - 1];
+        let r = itm::p2p(&params, &raised, real_step)?;
         let iv = r.intermediate;
+        let brg = geo::bearing(a, b);
+        let departure = iv.terrain_theta_hzn[0];
+        let att = req
+            .budget
+            .tx_antenna
+            .map(|ant| ant.attenuation_db(brg, departure));
+        let link_loss = r.loss_db + att.unwrap_or(0.0);
         let rx_power = req
             .budget
             .eirp_dbm
-            .map(|p| rx_power_dbm(p, req.budget.rx_gain_dbi, r.loss_db));
+            .map(|p| rx_power_dbm(p, req.budget.rx_gain_dbi, link_loss));
         let field = req
             .budget
             .eirp_dbm
-            .map(|p| field_strength_dbuvm(p, r.loss_db, params.f_mhz));
+            .map(|p| field_strength_dbuvm(p, link_loss, params.f_mhz));
         Ok(P2pResponse {
             path_loss_db: r.loss_db,
             free_space_loss_db: iv.a_fs_db,
@@ -423,7 +450,9 @@ async fn p2p(
             mode: iv.mode.as_str(),
             path_geometry: iv.path_geometry.as_str(),
             distance_km: dist / 1000.0,
-            bearing_deg: geo::bearing(a, b).to_degrees(),
+            bearing_deg: brg.to_degrees(),
+            departure_angle_deg: departure.to_degrees(),
+            tx_antenna_attenuation_db: att,
             tx_ground_m: elev[0],
             rx_ground_m: *elev.last().unwrap(),
             rx_power_dbm: rx_power,
@@ -444,6 +473,7 @@ async fn p2p(
             profile: req.include_profile.then_some(ProfileOut {
                 step_m: real_step,
                 elevations_m: elev,
+                obstacles_m: raised,
             }),
             missing_tiles: ts.missing_keys().iter().map(|k| k.name()).collect(),
         })
@@ -587,6 +617,9 @@ async fn coverage_handler(
         ));
     }
     let params = req.itm.to_params(req.tx.height_m, req.rx_height_m)?;
+    if let Some(ant) = &req.budget.tx_antenna {
+        ant.validate()?;
+    }
     let fast = req.fast.stride();
     if fast > 100_000 {
         return Err(AppError::bad_request(
@@ -628,6 +661,12 @@ async fn coverage_handler(
             radius_m,
             downsample: req.downsample,
             params,
+            clutter_m: req.itm.clutter_height_m,
+            // `path_loss` reste la perte de propagation seule.
+            antenna: req
+                .budget
+                .tx_antenna
+                .filter(|_| req.output != Quantity::PathLoss),
             max_radials: lim.max_radials,
             interp: req.interp,
             fast,

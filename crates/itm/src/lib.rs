@@ -271,6 +271,9 @@ pub struct Intermediate {
     pub mode: PropMode,
     /// Horizons radio trouvés sur le profil réel (m)
     pub terrain_d_hzn_m: [f64; 2],
+    /// Angles d'horizon sur le profil réel (rad), vers l'autre antenne en vue directe ;
+    /// `theta_hzn` est, lui, recalculé par ITM en vue directe
+    pub terrain_theta_hzn: [f64; 2],
     /// Vue directe / un horizon / deux horizons (sur le profil réel)
     pub path_geometry: PathGeometry,
 }
@@ -327,6 +330,24 @@ pub fn validate(p: &P2pParams, w: &mut Warnings) -> Result<(), ItmError> {
         return Err(ItmError::InvalidLocation);
     }
     Ok(())
+}
+
+/// Écart d'altitude (m) sous lequel deux points voisins sont sur un plan d'eau : Copernicus
+/// aplanit mers et lacs, alors que le terrain mesuré varie toujours un peu.
+const WATER_FLAT_M: f64 = 1e-3;
+
+/// Profil rehaussé d'un sursol uniforme de `clutter_m` mètres, sauf à l'émetteur (index 0) et
+/// sur l'eau (mers et lacs, reconnus à leur platitude). Le dernier point est rehaussé :
+/// l'appelant doit remettre le sol nu au pied du récepteur.
+pub fn raise_clutter(ground: &[f64], clutter_m: f64) -> Vec<f64> {
+    let mut z = ground.to_vec();
+    let flat = |a: usize, b: usize| (ground[a] - ground[b]).abs() < WATER_FLAT_M;
+    for i in 1..z.len() {
+        if !(flat(i - 1, i) || i + 1 < z.len() && flat(i, i + 1)) {
+            z[i] += clutter_m;
+        }
+    }
+    z
 }
 
 /// Calcul ITM point à point (équivalent de `ITM_P2P_TLS_Ex`).
@@ -451,6 +472,7 @@ pub(crate) fn finish(
             theta_hzn: qp.theta_hzn,
             mode,
             terrain_d_hzn_m: qp.terrain_d_hzn_m,
+            terrain_theta_hzn: qp.terrain_theta_hzn,
             path_geometry: PathGeometry::classify(qp.terrain_d_hzn_m, qp.d_m, spacing_m),
         },
     })
