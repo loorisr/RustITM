@@ -123,6 +123,67 @@ impl VarConsts {
     }
 }
 
+/// [`VarConsts`] en `f32`, branches déjà résolues : chaque terme a un facteur, nul s'il ne
+/// s'applique pas. Une courbe est `[c1, c2, x1, x2, x3]`.
+pub(crate) struct VarConstsF32 {
+    pub d_ex_f: f32,
+    pub sigma_s_on: f32,
+    pub sigma_l_on: f32,
+    pub v_med: [f32; 5],
+    pub sigma_t: [f32; 5],
+    pub sigma_t_f: f32,
+    pub yt2_f: f32,
+    pub yl2_f: f32,
+    pub yr_t: f32,
+    pub yr_l: f32,
+    pub yr_tl: f32,
+    pub ys_t2: f32,
+    pub ys_l2: f32,
+    pub z_s: f32,
+}
+
+impl VarConsts {
+    pub(crate) fn to_f32(self) -> VarConstsF32 {
+        let (c, m, z_t, z_l, z_s) = (self.c, self.mode, self.z_t, self.z_l, self.z_s);
+        let on = |b: bool| f32::from(u8::from(b));
+        let when = |b: bool, v: f64| if b { v as f32 } else { 0.0 };
+        let minus = z_t < 0.0;
+        let f = if minus {
+            self.g_minus
+        } else if z_t <= Z_D[c] {
+            self.g_plus
+        } else {
+            self.g_plus * (C_D[c] + (1.0 - C_D[c]) * Z_D[c] / z_t)
+        };
+        let single = m == SINGLE_MESSAGE;
+        let accidental = m == ACCIDENTAL;
+        let mobile = m == MOBILE;
+        let broadcast = !(single || accidental || mobile);
+        let zs2 = z_s * z_s;
+        VarConstsF32 {
+            d_ex_f: self.d_ex_f as f32,
+            sigma_s_on: on(!self.plus20),
+            sigma_l_on: on(!self.plus10),
+            v_med: ALL_YEAR.map(|row| row[c] as f32),
+            sigma_t: if minus {
+                [BSM1, BSM2, XSM1, XSM2, XSM3]
+            } else {
+                [BSP1, BSP2, XSP1, XSP2, XSP3]
+            }
+            .map(|row| row[c] as f32),
+            sigma_t_f: f as f32,
+            yt2_f: (z_t * z_t / (7.8 + zs2)) as f32,
+            yl2_f: (z_l * z_l / (24.0 + zs2)) as f32,
+            yr_t: when(accidental || broadcast, z_t),
+            yr_l: when(broadcast, z_l),
+            yr_tl: when(mobile, z_t),
+            ys_t2: on(single),
+            ys_l2: on(single || accidental),
+            z_s: z_s as f32,
+        }
+    }
+}
+
 pub fn variability(
     vc: &VarConsts,
     h_e: [f64; 2],

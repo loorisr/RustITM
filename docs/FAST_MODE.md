@@ -19,13 +19,13 @@ The coverage calls ITM for every step `k` of a radial, on the sub-profile `[0..=
 the profile. In fast mode, one `FastRadial` per radial keeps what can be reused from one
 distance to the next:
 
-1. **Horizons in O(log n).** Seen from either terminal, the horizon is the point of tangency
+1. **Horizons from the previous one.** Seen from either terminal, the horizon is the point of tangency
    with the upper convex hull of the points `(xᵢ, zᵢ − xᵢ²/2a)`, where `a` is the effective
    earth radius. The hull is built incrementally along the radial (amortised O(1) per point),
-   and each query is a binary search. `a` depends on the mean height of each sub-profile, so
-   the hull is built for a reference `a` and rebuilt when the curvature drifts by more than
-   0.1 %. The chosen point is then refined along the hull with the exact `a`, and the angle
-   is recomputed with the reference formula.
+   and each query climbs along it from the previous horizon, which rarely moves far. `a`
+   depends on the mean height of each sub-profile, so the hull is built for a reference `a`
+   and rebuilt when the curvature drifts by more than 0.1 % (`N = 1`) or 0.4 % (`N` ≥ 2). The
+   climb itself uses the exact `a` and the reference formula.
 2. **Horizon distances to the bit.** The reference accumulates distances in floating point
    (`d_tx += xi`, `d_rx -= xi`), and the bounds of the linear fits that follow fall exactly on
    multiples of the step. A distance that is off by 1 ulp can move a fit bound by one point
@@ -38,8 +38,13 @@ distance to the next:
    sub-profile) and interpolated linearly in between. The last anchor is the end of the
    radial.
 
-Longley-Rice and the variability stay the reference code. They are what remains at large N:
-about 1 µs per call.
+5. **Longley-Rice and variability in batches** (N ≥ 2, `crates/itm/src/batch.rs`): the same
+   formulas in branch-free `f32`, on up to 64 points at a time, which the compiler vectorises
+   (8 points at once with AVX2). AVX2 is detected at run time; other x86-64 CPUs run the same
+   code without it and get the same result to the bit, only slower. Against the `f64`
+   reference, on 2.1 M points with random parameters (20 MHz–20 GHz, all climates and
+   variability modes), the largest difference is 0.003 dB. `N = 1`, the exact mode and
+   `/v1/p2p` keep the `f64` reference code.
 
 ## Measurements
 
@@ -50,13 +55,18 @@ already loaded. "Contour": pixels that change side of the −120 dBm threshold a
 
 | Mode | 20 threads | 1 thread | Speed-up (1 thread) | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Exact | 0.81 s | 12.28 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
-| `fast 1` | 0.59 s | 8.95 s | 1.37× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
-| `fast 5` | 0.45 s | | | 0.049 dB | 99.962 % | 99.998 % | 0.0000 % | 6.2 dB | 0.051 % |
-| `fast 10` | 0.37 s | 5.38 s | 2.28× | 0.066 dB | 99.842 % | 99.995 % | 0.0001 % | 7.6 dB | 0.066 % |
-| `fast 20` | 0.33 s | 4.72 s | 2.61× | 0.089 dB | 99.475 % | 99.969 % | 0.0020 % | 14.0 dB | 0.090 % |
-| **`fast 50`** | 0.31 s | 4.31 s | **2.85×** | 0.150 dB | 97.960 % | **99.724 %** | 0.0277 % | 13.0 dB | 0.182 % |
-| `fast 100` | 0.30 s | | | 0.235 dB | 95.458 % | 99.292 % | 0.1281 % | 11.9 dB | 0.312 % |
+| Exact | 0.72 s | 11.74 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
+| `fast 1` | 0.52 s | 8.12 s | 1.45× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
+| `fast 5` | 0.29 s | | | 0.051 dB | 99.975 % | 99.999 % | 0.0000 % | 6.2 dB | 0.055 % |
+| `fast 10` | 0.22 s | 3.18 s | 3.70× | 0.068 dB | 99.868 % | 99.997 % | 0.0001 % | 7.6 dB | 0.069 % |
+| `fast 20` | 0.19 s | 2.59 s | 4.53× | 0.090 dB | 99.527 % | 99.972 % | 0.0020 % | 14.0 dB | 0.095 % |
+| **`fast 50`** | 0.16 s | 2.24 s | **5.25×** | 0.147 dB | 98.148 % | **99.732 %** | 0.0277 % | 13.0 dB | 0.188 % |
+| `fast 100` | 0.16 s | | | 0.225 dB | 95.999 % | 99.335 % | 0.1280 % | 11.9 dB | 0.324 % |
+
+Docker image limited to 4 E-cores (transmitter in Chambéry, `fast 50`, `f32`, HTTP request):
+1.67 s before the batch computation, 0.84 s with it.
+
+The two measurements below predate the batch computation (step 5).
 
 `interp: bilinear` on the same map: exact 1.09 s, `fast 1` 0.82 s (identical result),
 `fast 20` 0.43 s (99.97 % within 3 dB), `fast 50` 0.42 s (99.73 %).
@@ -68,14 +78,14 @@ Reading:
 
 - `fast 1` gives the same map as the exact mode here (max difference 0.0 dB after rounding to
   float32); only the summation order of the mean path height differs, at the 1e-12 level.
-- The speed-up levels off from N ≈ 20: what remains is the per-pixel Longley-Rice and
-  variability computation, which does not depend on N.
+- The speed-up levels off from N ≈ 20: what remains (horizons, batch computation, terrain
+  profiles) does not depend on N.
 - **Default `N = 50`** for `fast: true`, as in Signal-Server. N = 20 is a little more accurate
   (10× fewer pixels off by more than 6 dB) for nearly the same speed; ITM's own uncertainty
   is several dB, so either is reasonable.
 
 Signal-Server also vectorises the loss computation (`lrprop`) over batches of 8 pixels
-(AVX2 + libmvec). This port does not.
+(AVX2 + libmvec).
 
 ## Comparison with Signal-Server
 
@@ -84,6 +94,9 @@ itm-api (commit `f4b4225`), on the same GLO-90 tiles and the same machine (Intel
 265K, 8 P + 12 E cores). The transmitter is at 46.0° N 6.0° E (Alps, Mont Blanc, Lake Geneva):
 the tiles cover the whole 100 km disc, so no part of it is treated as sea. 145 MHz, 30 m mast,
 receiver 2 m, radius 100 km. Best of 5 runs (Signal-Server) or 3 requests (itm-api).
+
+**These figures predate the batch computation**, which makes itm-api's `fast: 50` about twice
+as fast; they have not been measured again.
 
 Signal-Server's `-fast` only works with its own ITM (`-pm 1`). Its NTIA ITM v1.3 (`-pm 13`),
 the model itm-api uses, has no fast mode.

@@ -70,9 +70,23 @@ impl<'a> RadialItm<'a> {
         }
     }
 
-    #[inline]
-    fn loss(&mut self, k: usize, antenna: Option<&TxAntenna>, azimuth: f64) -> Option<f32> {
-        let r = match self {
+    /// Affaiblissement aux pas `ks` (croissants), antenne comprise, écrit dans `out[k]` ; NaN
+    /// si ITM échoue. Renvoie (appels, erreurs).
+    fn losses(
+        &mut self,
+        ks: impl Iterator<Item = usize>,
+        antenna: Option<&TxAntenna>,
+        azimuth: f64,
+        out: &mut [f32],
+    ) -> (u64, u64) {
+        let (mut calls, mut errors) = (0, 0);
+        let mut store = |k: usize, loss: f64, theta: f64| {
+            calls += 1;
+            errors += u64::from(loss.is_nan());
+            let att = antenna.map_or(0.0, |a| a.attenuation_db(azimuth, theta));
+            out[k] = (loss + att) as f32;
+        };
+        match self {
             RadialItm::Exact {
                 params,
                 ground,
@@ -80,18 +94,19 @@ impl<'a> RadialItm<'a> {
                 step,
                 hint,
             } => {
-                let raised = std::mem::replace(&mut elev[k], ground[k]);
-                let r = itm::p2p_hinted(params, &elev[..=k], *step, hint);
-                elev[k] = raised;
-                r
+                for k in ks {
+                    let raised = std::mem::replace(&mut elev[k], ground[k]);
+                    let r = itm::p2p_hinted(params, &elev[..=k], *step, hint);
+                    elev[k] = raised;
+                    match r {
+                        Ok(r) => store(k, r.loss_db, r.intermediate.terrain_theta_hzn[0]),
+                        Err(_) => store(k, f64::NAN, 0.0),
+                    }
+                }
             }
-            RadialItm::Fast(f) => f.loss(k),
-        };
-        let r = r.ok()?;
-        let att = antenna.map_or(0.0, |a| {
-            a.attenuation_db(azimuth, r.intermediate.terrain_theta_hzn[0])
-        });
-        Some((r.loss_db + att) as f32)
+            RadialItm::Fast(f) => f.losses(ks, |k, loss, theta| store(k, loss.into(), theta)),
+        }
+        (calls, errors)
     }
 }
 
@@ -350,17 +365,12 @@ fn compute_nearest(
             let brg = TAU * j as f64 / n_rad as f64;
             let elev = radial_profile(tiles, spec.tx, brg, step, k_max);
             let mut out = vec![f32::NAN; k_max + 1];
-            let (mut calls, mut errors) = (0u64, 0u64);
-            let mut eval = RadialItm::new(spec, &elev, step);
-            for k in 2..=k_max {
-                if need[k] {
-                    calls += 1;
-                    match eval.loss(k, spec.antenna.as_ref(), brg) {
-                        Some(v) => out[k] = v,
-                        None => errors += 1,
-                    }
-                }
-            }
+            let (calls, errors) = RadialItm::new(spec, &elev, step).losses(
+                (2..=k_max).filter(|&k| need[k]),
+                spec.antenna.as_ref(),
+                brg,
+                &mut out,
+            );
             (out, calls, errors)
         })
         .collect();
@@ -403,14 +413,12 @@ fn compute_bilinear(
             let brg = TAU * j as f64 / n_rad as f64;
             let elev = radial_profile(tiles, spec.tx, brg, step, n_steps);
             let mut out = vec![f32::NAN; n_steps + 1];
-            let mut errors = 0u64;
-            let mut eval = RadialItm::new(spec, &elev, step);
-            for (k, v) in out.iter_mut().enumerate().skip(2) {
-                match eval.loss(k, spec.antenna.as_ref(), brg) {
-                    Some(l) => *v = l,
-                    None => errors += 1,
-                }
-            }
+            let (_, errors) = RadialItm::new(spec, &elev, step).losses(
+                2..=n_steps,
+                spec.antenna.as_ref(),
+                brg,
+                &mut out,
+            );
             // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
             out[0] = out[2];
             out[1] = out[2];

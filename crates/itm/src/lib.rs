@@ -7,6 +7,7 @@
 //! Le calcul est fidèle à la référence : les 5 cas de test officiels NTIA sont reproduits
 //! (voir `tests/ntia.rs`).
 
+mod batch;
 mod complex;
 /// Fonctions internes du modèle, exposées pour les micro-benchmarks (`examples/split.rs`).
 /// Pas une API stable.
