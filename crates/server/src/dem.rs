@@ -651,11 +651,28 @@ impl TileSet {
 
     /// Altitude (m) par interpolation bilinéaire ; 0 m pour la mer ou hors emprise chargée.
     pub fn elevation(&self, lat: f64, lon: f64) -> f64 {
+        self.elevation_near(lat, lon, &mut None)
+    }
+
+    /// Comme [`TileSet::elevation`], pour une suite de points voisins : `last` garde la
+    /// dernière tuile utilisée et évite de la rechercher à chaque point.
+    pub fn elevation_near<'a>(
+        &'a self,
+        lat: f64,
+        lon: f64,
+        last: &mut Option<(TileKey, Option<&'a Tile>)>,
+    ) -> f64 {
         let lon = normalize_lon(lon);
-        let t = match self.tiles.get(&TileKey::containing(lat, lon)) {
-            Some(Some(t)) => t,
-            _ => return 0.0,
+        let key = TileKey::containing(lat, lon);
+        let t = match *last {
+            Some((k, t)) if k == key => t,
+            _ => {
+                let t = self.tiles.get(&key).and_then(|t| t.as_deref());
+                *last = Some((key, t));
+                t
+            }
         };
+        let Some(t) = t else { return 0.0 };
         let fc = (lon - t.lon0) / t.dlon;
         let fr = (t.lat0 - lat) / t.dlat;
         let c0 = fc.floor();
@@ -683,6 +700,9 @@ impl TileSet {
 }
 
 pub fn normalize_lon(lon: f64) -> f64 {
+    if (-180.0..180.0).contains(&lon) {
+        return lon;
+    }
     let l = lon.rem_euclid(360.0);
     if l >= 180.0 {
         l - 360.0
