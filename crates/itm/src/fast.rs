@@ -16,13 +16,12 @@
 //!
 //! Le reste (Longley-Rice, variabilité) est le calcul de référence.
 
-use crate::complex::Complex;
 use crate::core::{
     compute_delta_h_hinted, fdim, find_horizons, quick_pfl_finish, DeltaHHint, QuickPflOut,
 };
 use crate::Warnings;
 use crate::{
-    finish, ground_impedance, raise_clutter, refractivity, validate, ItmError, P2pParams, P2pResult,
+    finish, raise_clutter, refractivity, validate, ItmError, LinkConsts, P2pParams, P2pResult,
 };
 
 /// Pas des ancres de Δh par défaut, comme Signal-Server (`-fast` = `-fast 50`). Sur une carte
@@ -38,7 +37,7 @@ pub const QC_REBUILD_TOL: f64 = 1e-3;
 pub struct FastRadial<'a> {
     p: P2pParams,
     w0: Warnings,
-    z_g: Complex,
+    consts: LinkConsts,
     /// Sol nu, qui sert au pied du récepteur
     ground: &'a [f64],
     /// Profil avec sursol ; le point récepteur est ramené à `ground` le temps d'un calcul
@@ -97,7 +96,7 @@ impl<'a> FastRadial<'a> {
         Ok(Self {
             p: *p,
             w0,
-            z_g: ground_impedance(p),
+            consts: LinkConsts::new(p),
             ground,
             z,
             xi,
@@ -346,7 +345,7 @@ impl<'a> FastRadial<'a> {
             (d_start, d_end),
             |a, b| self.lls(np, a, b),
         );
-        finish(&p, self.w0, self.z_g, gamma_e, n_s, &qp, xi)
+        finish(&self.consts, self.w0, gamma_e, n_s, &qp, xi)
     }
 }
 

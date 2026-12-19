@@ -388,10 +388,10 @@ fn p2p_impl(
     let h_sys = elevations[p10..=(np - p10)].iter().sum::<f64>() / (np - 2 * p10 + 1) as f64;
 
     let (gamma_e, n_s) = refractivity(p.n0, h_sys);
-    let z_g = ground_impedance(p);
+    let consts = LinkConsts::new(p);
     let h = [p.h_tx_m, p.h_rx_m];
     let qp = core::quick_pfl_hinted(elevations, spacing_m, gamma_e, h, hint);
-    finish(p, w, z_g, gamma_e, n_s, &qp, spacing_m)
+    finish(&consts, w, gamma_e, n_s, &qp, spacing_m)
 }
 
 /// Gradient de courbure effectif γe et réfractivité de surface Ns (`InitializePointToPoint`).
@@ -407,7 +407,7 @@ pub(crate) fn refractivity(n0: f64, h_sys: f64) -> (f64, f64) {
 }
 
 /// Impédance de surface du sol (`InitializePointToPoint`).
-pub(crate) fn ground_impedance(p: &P2pParams) -> Complex {
+fn ground_impedance(p: &P2pParams) -> Complex {
     let ep_r = Complex::new(p.epsilon, 18000.0 * p.sigma / p.f_mhz);
     let z_g = (ep_r - 1.0).sqrt();
     if p.polarization == Polarization::Vertical {
@@ -417,46 +417,48 @@ pub(crate) fn ground_impedance(p: &P2pParams) -> Complex {
     }
 }
 
+/// Tout ce qui ne dépend pas du profil, calculé une fois pour toute une carte.
+pub(crate) struct LinkConsts {
+    h: [f64; 2],
+    radio: core::RadioConsts,
+    var: variability::VarConsts,
+}
+
+impl LinkConsts {
+    pub(crate) fn new(p: &P2pParams) -> Self {
+        Self {
+            h: [p.h_tx_m, p.h_rx_m],
+            radio: core::RadioConsts::new(p.f_mhz, ground_impedance(p)),
+            var: variability::VarConsts::new(p),
+        }
+    }
+}
+
 /// Affaiblissement de référence, variabilité et résultat, une fois le profil analysé.
 #[inline]
 pub(crate) fn finish(
-    p: &P2pParams,
+    c: &LinkConsts,
     mut w: Warnings,
-    z_g: Complex,
     gamma_e: f64,
     n_s: f64,
     qp: &core::QuickPflOut,
     spacing_m: f64,
 ) -> Result<P2pResult, ItmError> {
-    let h = [p.h_tx_m, p.h_rx_m];
     let (a_ref, mode) = core::longley_rice(
         qp.theta_hzn,
-        p.f_mhz,
-        z_g,
+        &c.radio,
         qp.d_hzn_m,
         qp.h_e_m,
         gamma_e,
         n_s,
         qp.delta_h_m,
-        h,
+        c.h,
         qp.d_m,
         &mut w,
     )?;
 
-    let a_fs = core::free_space_loss(qp.d_m, p.f_mhz);
-    let var = variability::variability(
-        p.time,
-        p.location,
-        p.situation,
-        qp.h_e_m,
-        qp.delta_h_m,
-        p.f_mhz,
-        qp.d_m,
-        a_ref,
-        p.climate as i32,
-        p.mdvar,
-        &mut w,
-    );
+    let a_fs = c.radio.free_space_loss(qp.d_m);
+    let var = variability::variability(&c.var, qp.h_e_m, qp.delta_h_m, qp.d_m, a_ref, &mut w);
 
     Ok(P2pResult {
         loss_db: var + a_fs,
