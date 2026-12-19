@@ -2,10 +2,11 @@
 
 use std::io::Cursor;
 
-use anyhow::Result;
-use tiff::encoder::compression::DeflateLevel;
-use tiff::encoder::{colortype, Compression, TiffEncoder};
-use tiff::tags::Tag;
+use anyhow::{ensure, Result};
+use rayon::prelude::*;
+use tiff::encoder::compression::{CompressionAlgorithm, Deflate, DeflateLevel};
+use tiff::encoder::TiffEncoder;
+use tiff::tags::{CompressionMethod, PhotometricInterpretation, Predictor, SampleFormat, Tag};
 
 use crate::coverage::Grid;
 
@@ -21,6 +22,28 @@ pub struct GeoRef {
     pub pixel_is_point: bool,
 }
 
+/// Lignes par bande : chaque bande est compressée à part, en parallèle.
+const ROWS_PER_STRIP: usize = 64;
+
+/// Compresse une bande : prédicteur flottant TIFF (octets regroupés par poids, du plus fort au
+/// plus faible, puis différences le long de la ligne) et Deflate.
+fn encode_strip(rows: &[f32], width: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; rows.len() * 4];
+    for (row, out) in rows.chunks(width).zip(bytes.chunks_mut(width * 4)) {
+        for (i, v) in row.iter().enumerate() {
+            for (plane, b) in v.to_be_bytes().into_iter().enumerate() {
+                out[plane * width + i] = b;
+            }
+        }
+        for i in (1..out.len()).rev() {
+            out[i] = out[i].wrapping_sub(out[i - 1]);
+        }
+    }
+    let mut strip = Vec::new();
+    Deflate::with_level(DeflateLevel::Fast).write_to(&mut strip, &bytes)?;
+    Ok(strip)
+}
+
 /// Encode un raster float32 en GeoTIFF (compression Deflate) avec les GeoKeys EPSG:4326.
 pub fn geotiff_f32(
     width: u32,
@@ -29,12 +52,41 @@ pub fn geotiff_f32(
     geo: &GeoRef,
     nodata: Option<f32>,
 ) -> Result<Vec<u8>> {
+    let w = width as usize;
+    ensure!(
+        !data.is_empty() && data.len() == w * height as usize,
+        "raster {width} × {height} : {} valeurs",
+        data.len()
+    );
+    let strips = data
+        .par_chunks(w * ROWS_PER_STRIP)
+        .map(|rows| encode_strip(rows, w))
+        .collect::<std::io::Result<Vec<_>>>()?;
+
     let mut buf = Cursor::new(Vec::new());
     {
-        let mut enc = TiffEncoder::new(&mut buf)?
-            .with_compression(Compression::Deflate(DeflateLevel::Balanced));
-        let mut img = enc.new_image::<colortype::Gray32Float>(width, height)?;
-        let e = img.encoder();
+        let mut enc = TiffEncoder::new(&mut buf)?;
+        let mut e = enc.image_directory()?;
+        let mut offsets = Vec::with_capacity(strips.len());
+        let mut sizes = Vec::with_capacity(strips.len());
+        for s in &strips {
+            offsets.push(u32::try_from(e.write_data(&s[..])?)?);
+            sizes.push(u32::try_from(s.len())?);
+        }
+        e.write_tag(Tag::ImageWidth, width)?;
+        e.write_tag(Tag::ImageLength, height)?;
+        e.write_tag(Tag::BitsPerSample, 32u16)?;
+        e.write_tag(Tag::SamplesPerPixel, 1u16)?;
+        e.write_tag(Tag::SampleFormat, SampleFormat::IEEEFP.to_u16())?;
+        e.write_tag(
+            Tag::PhotometricInterpretation,
+            PhotometricInterpretation::BlackIsZero.to_u16(),
+        )?;
+        e.write_tag(Tag::Compression, CompressionMethod::Deflate.to_u16())?;
+        e.write_tag(Tag::Predictor, Predictor::FloatingPoint.to_u16())?;
+        e.write_tag(Tag::RowsPerStrip, ROWS_PER_STRIP as u32)?;
+        e.write_tag(Tag::StripOffsets, &offsets[..])?;
+        e.write_tag(Tag::StripByteCounts, &sizes[..])?;
         e.write_tag(Tag::ModelPixelScaleTag, &[geo.dlon, geo.dlat, 0.0][..])?;
         e.write_tag(
             Tag::ModelTiepointTag,
@@ -63,7 +115,7 @@ pub fn geotiff_f32(
         if let Some(nd) = nodata {
             e.write_tag(Tag::GdalNodata, format!("{nd}").as_str())?;
         }
-        img.write_data(data)?;
+        e.finish()?;
     }
     Ok(buf.into_inner())
 }
@@ -138,4 +190,35 @@ pub fn grid_png(g: &Grid, weak: f32, strong: f32, alpha: u8) -> Result<Vec<u8>> 
         w.write_image_data(&rgba)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geotiff_round_trip() {
+        // 150 lignes : la dernière bande est incomplète
+        let (w, h) = (37usize, 150usize);
+        let data: Vec<f32> = (0..w * h)
+            .map(|i| match i % 7 {
+                0 => NODATA,
+                _ => -120.0 + (i as f32).sin() * 40.0,
+            })
+            .collect();
+        let geo = GeoRef {
+            west: 5.0,
+            north: 46.0,
+            dlon: 0.001,
+            dlat: 0.001,
+            pixel_is_point: false,
+        };
+        let tif = geotiff_f32(w as u32, h as u32, &data, &geo, Some(NODATA)).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(Cursor::new(tif)).unwrap();
+        assert_eq!(dec.dimensions().unwrap(), (w as u32, h as u32));
+        match dec.read_image().unwrap() {
+            tiff::decoder::DecodingResult::F32(v) => assert_eq!(v, data),
+            _ => panic!("float32 attendu"),
+        }
+    }
 }
