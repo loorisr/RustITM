@@ -56,14 +56,25 @@ couverture plus pessimiste qu'à 50 %.
 
 Pour splat-API, il faut ajouter le lancement d'un processus par requête et l'écriture du GeoTIFF.
 
+Ces temps datent d'avant le calcul par paquets d'itm-api (voir plus bas). Mesure du 19/12/2026
+sur les deux services en ligne, sur le même Intel N100 (4 cœurs) : même carte, mode rapide
+(N = 50), requête HTTP complète, médiane de 8 tirs alternés (`scripts/bench_http.py`) :
+
+| Service, format | Temps |
+|---|---:|
+| itm-api, `geotiff` | **2,08 s** |
+| itm-api, `f32` | 2,09 s |
+| itm-api, `png` | 2,14 s |
+| splat-API, GeoTIFF colorisé | 3,15 s |
+
 ## Lequel choisir
 
 - **splat-API** pour du Meshtastic (son API est celle du Site Planner), si on a besoin de
-  diagrammes d'antenne mesurés (`.az`/`.el`) ou du MNE à 30 m, ou pour un serveur sur une petite machine :
-  sur un Intel N100 à 4 cœurs, le `-fast` de Signal-Server est environ 1,9× plus rapide par cœur.
+  diagrammes d'antenne mesurés (`.az`/`.el`) ou du MNE à 30 m.
 - **itm-api** pour étudier des liens point à point (profil, Fresnel), pour récupérer les valeurs
-  numériques des cartes et les traiter ailleurs, ou pour un déploiement simple : un binaire, une
-  image Docker `FROM scratch`, rien d'autre à installer.
+  numériques des cartes et les traiter ailleurs, pour un serveur sur une petite machine (1,5× plus
+  rapide que splat-API sur un Intel N100), ou pour un déploiement simple : un binaire, une image
+  Docker `FROM scratch`, rien d'autre à installer.
 
 S'il ne faut en garder qu'un : itm-api pour de la planification radio générale, parce que le point
 à point et les vraies valeurs manquent à splat-API ; splat-API si les diagrammes d'antenne réels ou la
@@ -73,10 +84,10 @@ Les deux projets ont été écrits par une IA et ne sont pas validés par des me
 
 ## itm-api et l'AVX2
 
-Les temps ci-dessus datent d'avant le calcul par paquets. Depuis, le mode rapide
+Les temps à 1 et 20 threads ci-dessus datent d'avant le calcul par paquets. Depuis, le mode rapide
 (`fast` ≥ 2) calcule Longley-Rice et la variabilité par paquets, en `f32` et en AVX2 quand le
 processeur le permet (détection à l'exécution, une seule image Docker). Il est environ deux fois
-plus rapide ; la comparaison avec Signal-Server n'a pas été refaite. Détails et précision :
+plus rapide ; la comparaison avec Signal-Server seul n'a pas été refaite. Détails et précision :
 [FAST_MODE.md](FAST_MODE.md).
 
 Changer seulement `-C target-cpu` (`x86-64-v3`, `native`) n'apportait rien au mode rapide et
