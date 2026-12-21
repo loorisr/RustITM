@@ -125,6 +125,12 @@
     $('#toasts').append(el);
     setTimeout(() => el.remove(), kind === 'error' ? 9000 : 5000);
   }
+  // Tuiles MNE absentes : le serveur les lit à 0 m. En mer c'est normal, ailleurs le résultat est faux.
+  function missingNote(tiles) {
+    if (!tiles?.length) return '';
+    const names = tiles.map(t => t.replace(/^.*?_([NS]\d+)_00_([EW]\d+)_00_DEM$/, '$1 $2'));
+    return `Relief absent, compté à 0 m : ${names.slice(0, 6).join(', ')}${names.length > 6 ? `… (${names.length} tuiles)` : ''}. Normal en mer ; sur terre, le résultat est faux.`;
+  }
   function download(blob, name) {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -403,6 +409,7 @@
     const head = j.rx_power_dbm != null
       ? `<div class="muted">Puissance reçue</div><div class="v">${fmt(j.rx_power_dbm)} dBm</div><div class="muted">PIRE max ${fmt(eirp(tx))} dBm · gain RX ${fmt(state.radio.rx_gain_dbi)} dBi</div>`
       : `<div class="muted">Affaiblissement</div><div class="v">${fmt(j.path_loss_db)} dB</div>`;
+    const warnings = [missingNote(j.missing_tiles), ...j.warnings.messages].filter(Boolean);
     $('#link-result').innerHTML = `
       <div class="result">
         <div class="big">${head}</div>
@@ -421,7 +428,7 @@
           <tr><td>Altitude sol TX / RX</td><td>${fmt(j.tx_ground_m, 0)} / ${fmt(j.rx_ground_m, 0)} m</td></tr>
           <tr><td>Irrégularité Δh</td><td>${fmt(j.intermediate.delta_h_m, 0)} m</td></tr>
         </table>
-        ${j.warnings.messages.length ? `<div class="warnings">⚠ ${j.warnings.messages.map(esc).join('<br>⚠ ')}</div>` : ''}
+        ${warnings.length ? `<div class="warnings">⚠ ${warnings.map(esc).join('<br>⚠ ')}</div>` : ''}
       </div>`;
   }
 
@@ -694,6 +701,8 @@
       renderLayer(ly);
       renderLayers();
       toast(`Couverture calculée : ${fmt(stats.itm_calls / 1e6, 2)} M appels ITM en ${fmt(ly.secs, 1)} s.`, 'ok');
+      const missing = missingNote(stats.missing_tiles);
+      if (missing) toast(missing, 'error');
     } catch (err) {
       if (err.name === 'AbortError') toast('Calcul annulé.');
       else toast('Couverture : ' + err.message, 'error');
