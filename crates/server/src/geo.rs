@@ -58,30 +58,6 @@ pub fn circle_bbox(c: LatLon, r: f64) -> (f64, f64, f64, f64) {
     )
 }
 
-/// Emprise d'un segment orthodromique (approximée par échantillonnage).
-pub fn path_bbox(a: LatLon, b: LatLon) -> (f64, f64, f64, f64) {
-    let d = distance(a, b);
-    let brg = bearing(a, b);
-    let n = ((d / 10_000.0).ceil() as usize).max(1);
-    let (mut s, mut w, mut no, mut e) = (a.lat, a.lon, a.lat, a.lon);
-    for i in 0..=n {
-        let p = destination(a, brg, d * i as f64 / n as f64);
-        // Déroule la longitude par rapport au départ pour gérer l'antiméridien.
-        let mut lon = p.lon;
-        if lon - a.lon > 180.0 {
-            lon -= 360.0;
-        } else if lon - a.lon < -180.0 {
-            lon += 360.0;
-        }
-        s = s.min(p.lat);
-        no = no.max(p.lat);
-        w = w.min(lon);
-        e = e.max(lon);
-    }
-    let m = 0.02;
-    (s - m, w - m, no + m, e + m)
-}
-
 /// Tuiles réellement utiles pour un trajet : celles à moins d'environ 1 km d'un échantillon
 /// (pas de 500 m), ce qui couvre chaque point du profil et ses pixels voisins pour
 /// l'interpolation bilinéaire aux bords de tuile. Un trajet court au milieu d'une tuile n'en
