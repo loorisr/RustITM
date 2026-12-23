@@ -17,6 +17,12 @@ use tracing_subscriber::EnvFilter;
 use itm_server::api::{router, AppState, Limits};
 use itm_server::dem::{bbox_key_count, keys_for_bbox, Dem, DemConfig, DiskStatus};
 
+/// L'allocateur de musl a un verrou global et rend la mémoire au noyau à chaque radiale : en mode
+/// rapide, il coûtait un tiers du temps de calcul dans l'image Docker.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// API de propagation radio ITM avec le MNE Copernicus GLO-90.
 /// Sans sous-commande, lance le serveur. Chaque option peut aussi être fournie par variable d'environnement.
 #[derive(Parser, Debug)]

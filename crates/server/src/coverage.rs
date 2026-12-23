@@ -501,74 +501,71 @@ fn compute_nearest(
     let nk = n_steps + 1;
     assert!(n_rad * nk < OUTSIDE as usize);
 
-    // 1) Point polaire (j·nk + k) associé à chaque pixel.
+    // Les grands tableaux partent de zéro (pages allouées par le noyau à la première écriture)
+    // et sont remplis en parallèle.
+
+    // 1) Point polaire (j·nk + k) associé à chaque pixel, et points réellement utilisés.
     let polar_map = PolarMap::new(spec, g, n_steps);
-    let mut keys = vec![OUTSIDE; w * h];
+    let mut keys = vec![0u32; w * h];
+    let needed: Vec<AtomicBool> = std::iter::repeat_with(AtomicBool::default)
+        .take(n_rad * nk)
+        .collect();
     keys.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
         if spec.fast > 1 {
-            return row_keys_approx(&polar_map, r, nk, row);
+            row_keys_approx(&polar_map, r, nk, row);
+        } else {
+            for (key, pos) in row.iter_mut().zip(polar_map.row(r)) {
+                *key = pos.map_or(OUTSIDE, |(fj, fk)| {
+                    let j = (fj.round() as usize) % n_rad;
+                    // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
+                    let k = (fk.round() as usize).clamp(2, n_steps);
+                    (j * nk + k) as u32
+                });
+            }
         }
-        for (key, pos) in row.iter_mut().zip(polar_map.row(r)) {
-            if let Some((fj, fk)) = pos {
-                let j = (fj.round() as usize) % n_rad;
-                // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
-                let k = (fk.round() as usize).clamp(2, n_steps);
-                *key = (j * nk + k) as u32;
+        for &key in row.iter() {
+            if key != OUTSIDE {
+                needed[key as usize].store(true, Ordering::Relaxed);
             }
         }
     });
 
-    // 2) Points polaires réellement utilisés.
-    let mut needed = vec![false; n_rad * nk];
-    for &key in &keys {
-        if key != OUTSIDE {
-            needed[key as usize] = true;
-        }
-    }
-
-    // 3) ITM uniquement aux points utilisés ; profil extrait jusqu'au dernier d'entre eux.
+    // 2) ITM uniquement aux points utilisés ; profil extrait jusqu'au dernier d'entre eux.
     let trig = step_trig(step, n_steps);
     let shared = SharedDeltaH::new(tiles, spec, g, &trig, cancel);
-    let radials: Vec<(Vec<f32>, u64, u64)> = (0..n_rad)
-        .into_par_iter()
-        .map(|j| {
+    let mut polar = vec![0.0f32; n_rad * nk];
+    let (itm_calls, itm_errors) = polar
+        .par_chunks_mut(nk)
+        .enumerate()
+        .map(|(j, out)| {
+            out.fill(f32::NAN);
             if cancel.load(Ordering::Relaxed) {
-                return (Vec::new(), 0, 0);
+                return (0, 0);
             }
-            let need = &needed[j * nk..(j + 1) * nk];
-            let Some(k_max) = need.iter().rposition(|&b| b) else {
-                return (Vec::new(), 0, 0);
+            let need = |k: usize| needed[j * nk + k].load(Ordering::Relaxed);
+            let Some(k_max) = (2..nk).rev().find(|&k| need(k)) else {
+                return (0, 0);
             };
             let brg = TAU * j as f64 / n_rad as f64;
             // Les ancres partagées valent pour la radiale entière.
             let end = if shared.is_some() { n_steps } else { k_max };
             let elev = profile(tiles, spec, brg, &trig[..=end]);
-            let mut out = vec![f32::NAN; k_max + 1];
             let mut radial = RadialItm::new(spec, &elev, step, shared.as_ref().map(|s| (s, j)));
-            let (calls, errors) = radial.losses(
-                (2..=k_max).filter(|&k| need[k]),
+            radial.losses(
+                (2..=k_max).filter(|&k| need(k)),
                 spec.antenna.as_ref(),
                 brg,
-                &mut out,
-            );
-            (out, calls, errors)
+                out,
+            )
         })
-        .collect();
-    let itm_calls = radials.iter().map(|r| r.1).sum();
-    let itm_errors = radials.iter().map(|r| r.2).sum();
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
 
-    // 4) Lecture directe de la valeur polaire de chaque pixel.
-    let mut data = vec![f32::NAN; w * h];
+    // 3) Lecture directe de la valeur polaire de chaque pixel.
+    let mut data = vec![0.0f32; w * h];
     data.par_iter_mut()
         .zip(keys.par_iter())
-        .for_each(|(cell, &key)| {
-            if key != OUTSIDE {
-                let (j, k) = (key as usize / nk, key as usize % nk);
-                if let Some(v) = radials[j].0.get(k) {
-                    *cell = *v;
-                }
-            }
-        });
+        .with_min_len(w)
+        .for_each(|(cell, &key)| *cell = polar.get(key as usize).copied().unwrap_or(f32::NAN));
     (data, itm_calls, itm_errors)
 }
 
