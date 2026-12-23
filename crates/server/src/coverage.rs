@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::dem::TileSet;
-use crate::geo::{radial_profile_with, step_trig, LatLon, EARTH_R};
+use crate::geo::{radial_profile_approx, radial_profile_with, step_trig, LatLon, EARTH_R};
 use crate::radio::TxAntenna;
 
 pub struct CoverageSpec {
@@ -300,6 +300,81 @@ impl<'a> PolarMap<'a> {
     }
 }
 
+/// Pixel hors du rayon, dans la table des points polaires de [`compute_nearest`].
+const OUTSIDE: u32 = u32::MAX;
+
+/// atan2 dans [0, 2π], à 1e-6 rad près et sans branche (vectorisable) ; NaN en (0, 0).
+#[inline(always)]
+fn atan2_approx(y: f64, x: f64) -> f64 {
+    let (ax, ay) = (x.abs(), y.abs());
+    let steep = ay > ax;
+    let t = if steep { ax / ay } else { ay / ax };
+    let z = t * t;
+    let p = 0.0028662257 * z - 0.0161657367;
+    let p = p * z + 0.0429096138;
+    let p = p * z - 0.0752896400;
+    let p = p * z + 0.1065626393;
+    let p = p * z - 0.1420889944;
+    let p = p * z + 0.1999355085;
+    let p = p * z - 0.3333314528;
+    let r = t + t * z * p;
+    let r = if steep { TAU / 4.0 - r } else { r };
+    let r = if x < 0.0 { TAU / 2.0 - r } else { r };
+    if y < 0.0 {
+        TAU - r
+    } else {
+        r
+    }
+}
+
+/// Point polaire `j·nk + k` le plus proche de chaque pixel de la ligne `r`, comme avec
+/// [`PolarMap::row`] mais par formules approchées et vectorisées (mode rapide).
+fn row_keys_approx(m: &PolarMap, r: usize, nk: usize, row: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(m: &PolarMap, r: usize, nk: usize, row: &mut [u32]) {
+            row_keys_impl(m, r, nk, row)
+        }
+        // SAFETY : AVX2 vient d'être détecté.
+        return unsafe { avx2(m, r, nk, row) };
+    }
+    row_keys_impl(m, r, nk, row)
+}
+
+#[inline(always)]
+fn row_keys_impl(m: &PolarMap, r: usize, nk: usize, row: &mut [u32]) {
+    let g = m.g;
+    let p2 = (g.north - (r as f64 + 0.5) * g.dlat).to_radians();
+    let (sin_p2, cos_p2) = p2.sin_cos();
+    let hav_lat = ((p2 - m.p1) / 2.0).sin().powi(2);
+    let (cc, cs, sc) = (m.cos_p1 * cos_p2, m.cos_p1 * sin_p2, m.sin_p1 * cos_p2);
+    let per_rad = g.n_radials as f64 / TAU;
+    let (n_rad, nk) = (g.n_radials as i32, nk as u32);
+    let k_max = m.n_steps as f64;
+    for (key, &(hav_lon, sin_dl, cos_dl)) in row.iter_mut().zip(&m.cols) {
+        let h = hav_lat + cc * hav_lon;
+        // asin(√h) développé en série : h < 0,01 jusqu'à 1000 km
+        let d = 2.0 * EARTH_R * h.sqrt() * (1.0 + h * (1.0 / 6.0 + h * 0.075));
+        let fj = atan2_approx(sin_dl * cos_p2, cs - sc * cos_dl) * per_rad;
+        // Conversions : NaN → 0 (pixel de l'émetteur).
+        let j = (fj + 0.5) as i32;
+        let j = if j >= n_rad { j - n_rad } else { j };
+        let k = (d / g.step_m + 0.5).clamp(2.0, k_max) as i32;
+        let v = (j as u32).wrapping_mul(nk).wrapping_add(k as u32);
+        *key = if d > m.radius_m { OUTSIDE } else { v };
+    }
+}
+
+/// Profil d'une radiale : positions approchées en mode rapide (`fast` ≥ 2).
+fn profile(tiles: &TileSet, spec: &CoverageSpec, brg: f64, trig: &[(f64, f64)]) -> Vec<f64> {
+    if spec.fast > 1 {
+        radial_profile_approx(tiles, spec.tx, brg, trig)
+    } else {
+        radial_profile_with(tiles, spec.tx, brg, trig)
+    }
+}
+
 /// Calcule l'affaiblissement de base (dB) sur la grille, plus l'atténuation de l'antenne.
 pub fn compute(tiles: &TileSet, spec: &CoverageSpec) -> (Grid, CoverageStats) {
     compute_cancellable(tiles, spec, &AtomicBool::new(false))
@@ -361,13 +436,15 @@ fn compute_nearest(
     let (w, h) = (g.width, g.height);
     let (step, n_rad) = (g.step_m, g.n_radials);
     let nk = n_steps + 1;
-    const OUTSIDE: u32 = u32::MAX;
     assert!(n_rad * nk < OUTSIDE as usize);
 
     // 1) Point polaire (j·nk + k) associé à chaque pixel.
     let polar_map = PolarMap::new(spec, g, n_steps);
     let mut keys = vec![OUTSIDE; w * h];
     keys.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
+        if spec.fast > 1 {
+            return row_keys_approx(&polar_map, r, nk, row);
+        }
         for (key, pos) in row.iter_mut().zip(polar_map.row(r)) {
             if let Some((fj, fk)) = pos {
                 let j = (fj.round() as usize) % n_rad;
@@ -399,7 +476,7 @@ fn compute_nearest(
                 return (Vec::new(), 0, 0);
             };
             let brg = TAU * j as f64 / n_rad as f64;
-            let elev = radial_profile_with(tiles, spec.tx, brg, &trig[..=k_max]);
+            let elev = profile(tiles, spec, brg, &trig[..=k_max]);
             let mut out = vec![f32::NAN; k_max + 1];
             let (calls, errors) = RadialItm::new(spec, &elev, step).losses(
                 (2..=k_max).filter(|&k| need[k]),
@@ -448,7 +525,7 @@ fn compute_bilinear(
                 return (vec![f32::NAN; n_steps + 1], 0);
             }
             let brg = TAU * j as f64 / n_rad as f64;
-            let elev = radial_profile_with(tiles, spec.tx, brg, &trig);
+            let elev = profile(tiles, spec, brg, &trig);
             let mut out = vec![f32::NAN; n_steps + 1];
             let (_, errors) = RadialItm::new(spec, &elev, step).losses(
                 2..=n_steps,
@@ -516,6 +593,19 @@ pub fn pixel_center(g: &Grid, r: usize, c: usize) -> LatLon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atan2_approx_matches() {
+        for i in 0..100_000 {
+            let a = TAU * i as f64 / 100_000.0;
+            let e = atan2_approx(a.sin(), a.cos()) - a;
+            // 2π au lieu de 0 : même radiale.
+            let e = e.abs().min((e.abs() - TAU).abs());
+            assert!(e < 1e-6, "{a} : {e}");
+        }
+        // Pixel de l'émetteur : NaN, lu comme la radiale 0.
+        assert_eq!(atan2_approx(0.0, 0.0) as i32, 0);
+    }
 
     #[test]
     fn grid_aligned_on_glo90_pixels() {

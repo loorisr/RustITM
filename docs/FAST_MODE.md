@@ -24,14 +24,17 @@ distance to the next:
    earth radius. The hull is built incrementally along the radial (amortised O(1) per point),
    and each query climbs along it from the previous horizon, which rarely moves far. `a`
    depends on the mean height of each sub-profile, so the hull is built for a reference `a`
-   and rebuilt when the curvature drifts by more than 0.1 % (`N = 1`) or 0.4 % (`N` ≥ 2). The
-   climb itself uses the exact `a` and the reference formula.
-2. **Horizon distances to the bit.** The reference accumulates distances in floating point
+   and rebuilt when the curvature drifts by more than 0.1 % (`N = 1`) or 2 % (`N` ≥ 2). The
+   climb itself uses the sub-profile's own `a` and the reference formula. For `N` ≥ 2, `a` and
+   Ns are only recomputed when the mean height moves by 20 m.
+2. **Horizon distances to the bit** (`N = 1`)**.** The reference accumulates distances in floating point
    (`d_tx += xi`, `d_rx -= xi`), and the bounds of the linear fits that follow fall exactly on
    multiples of the step. A distance that is off by 1 ulp can move a fit bound by one point
    and change the loss by 0.5 dB. The TX distances come from a per-radial table. The RX
    distance replays the recurrence `x -= xi` in O(number of binades): within a binade the
-   recurrence is an exact arithmetic progression.
+   recurrence is an exact arithmetic progression. For `N` ≥ 2 the RX distance is simply
+   `(k − i)·xi`: replaying the recurrence took 30 % of the time, for a precision lost in the
+   Δh interpolation.
 3. **Prefix sums** for the mean path height and the linear fits: O(1) instead of O(n).
 4. **Δh every N steps** (N ≥ 2): Δh is exact on the first N steps of each radial, then
    computed only at the anchors `N, 2N, 3N…` (with the reference horizons of the anchor
@@ -45,6 +48,9 @@ distance to the next:
    reference, on 2.1 M points with random parameters (20 MHz–20 GHz, all climates and
    variability modes), the largest difference is 0.003 dB. The exact mode and
    `/v1/p2p` keep the `f64` reference code.
+6. **Approximate geometry** (N ≥ 2, `geo.rs` and `coverage.rs`): positions along a radial are
+   exact every 16 points and interpolated in between (less than 1 m off), and the radial and
+   step of each pixel come from vectorised approximations (1e-6 rad).
 
 ## Measurements
 
@@ -55,19 +61,25 @@ already loaded. "Contour": pixels that change side of the −120 dBm threshold a
 
 | Mode | 20 threads | 1 thread | Speed-up (1 thread) | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Exact | 0.72 s | 11.74 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
-| `fast 1` | 0.45 s | 7.54 s | 1.60× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
-| `fast 5` | 0.29 s | | | 0.051 dB | 99.975 % | 99.999 % | 0.0000 % | 6.2 dB | 0.055 % |
-| `fast 10` | 0.22 s | 3.18 s | 3.70× | 0.068 dB | 99.868 % | 99.997 % | 0.0001 % | 7.6 dB | 0.069 % |
-| `fast 20` | 0.19 s | 2.59 s | 4.53× | 0.090 dB | 99.527 % | 99.972 % | 0.0020 % | 14.0 dB | 0.095 % |
-| **`fast 50`** | 0.16 s | 2.24 s | **5.25×** | 0.147 dB | 98.148 % | **99.732 %** | 0.0277 % | 13.0 dB | 0.188 % |
-| `fast 100` | 0.16 s | | | 0.225 dB | 95.999 % | 99.335 % | 0.1280 % | 11.9 dB | 0.324 % |
+| Exact | 0.72 s | 11.56 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
+| `fast 1` | 0.44 s | 6.76 s | 1.71× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
+| `fast 5` | 0.22 s | | | 0.064 dB | 99.706 % | 99.983 % | 0.0036 % | 22.6 dB | 0.080 % |
+| `fast 10` | 0.16 s | 2.02 s | 5.71× | 0.081 dB | 99.599 % | 99.980 % | 0.0036 % | 22.5 dB | 0.093 % |
+| `fast 20` | 0.12 s | 1.41 s | 8.19× | 0.101 dB | 99.255 % | 99.955 % | 0.0055 % | 22.6 dB | 0.117 % |
+| **`fast 50`** | 0.10 s | 1.05 s | **11.05×** | 0.158 dB | 97.875 % | **99.714 %** | 0.0314 % | 22.6 dB | 0.208 % |
+| `fast 100` | 0.09 s | | | 0.235 dB | 95.726 % | 99.318 % | 0.1318 % | 22.6 dB | 0.342 % |
+
+The largest errors are isolated pixels: they come from the simplified horizon distance, which
+sometimes moves a linear fit bound by one point (before it, `fast 50` peaked at 13.0 dB).
+
+On 4 E-cores of the same CPU, `fast 50` takes 0.48 s, against 0.80 s before steps 1, 2 and 6
+were simplified for `N` ≥ 2.
 
 Docker image limited to 4 E-cores (transmitter in Chambéry, `fast 50`, `f32`, HTTP request):
 1.67 s before the batch computation, 0.84 s with it.
 
-The `fast 1` row was measured again after `fast 1` moved to the batch computation; the other
-rows are older. The two measurements below predate the batch computation (step 5).
+The Docker figures predate the simplifications for `N` ≥ 2; the two measurements below also
+predate the batch computation (step 5).
 
 `interp: bilinear` on the same map: exact 1.09 s, `fast 1` 0.82 s (identical result),
 `fast 20` 0.43 s (99.97 % within 3 dB), `fast 50` 0.42 s (99.73 %).
@@ -78,11 +90,11 @@ with 99.95 % of pixels within 3 dB.
 Reading:
 
 - `fast 1` gives the same map as the exact mode here, to within 0.0001 dB (0.0002 dB at most on
-  4 other maps, 40 km, 22 MHz to 5.8 GHz): the difference is the `f32` rounding of step 5.
-- The speed-up levels off from N ≈ 20: what remains (horizons, batch computation, terrain
-  profiles) does not depend on N.
+  4 other maps, 40 km, 22 MHz to 5.8 GHz; 0.008 dB with `interp: bilinear`): the difference is the `f32` rounding of step 5.
+- The speed-up slows down from N ≈ 20: most of what remains (horizons, batch computation,
+  terrain profiles) does not depend on N.
 - **Default `N = 50`** for `fast: true`, as in Signal-Server. N = 20 is a little more accurate
-  (10× fewer pixels off by more than 6 dB) for nearly the same speed; ITM's own uncertainty
+  (6× fewer pixels off by more than 6 dB) for about 75–85 % of the speed; ITM's own uncertainty
   is several dB, so either is reasonable.
 
 Signal-Server also vectorises the loss computation (`lrprop`) over batches of 8 pixels
@@ -96,7 +108,8 @@ itm-api (commit `f4b4225`), on the same GLO-90 tiles and the same machine (Intel
 the tiles cover the whole 100 km disc, so no part of it is treated as sea. 145 MHz, 30 m mast,
 receiver 2 m, radius 100 km. Best of 5 runs (Signal-Server) or 3 requests (itm-api).
 
-**These figures predate the batch computation**, which makes itm-api's `fast: 50` about twice
+**These figures predate the batch computation and the simplifications for `N` ≥ 2**; the former
+alone makes itm-api's `fast: 50` about twice
 as fast; they have not been measured again.
 
 Signal-Server's `-fast` only works with its own ITM (`-pm 1`). Its NTIA ITM v1.3 (`-pm 13`),
