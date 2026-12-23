@@ -10,7 +10,7 @@
 //!   distance d'horizon sont ensuite recalculés avec le `a` exact du sous-profil ;
 //! - **Δh recalculé tous les N points** (« ancres » k = N, 2N, 3N…) et interpolé linéairement
 //!   entre deux ancres ; exact sur les N premiers points de la radiale. `N = 1` : Δh exact à
-//!   chaque point, seuls les horizons et les sommes sont accélérés (mode quasi exact) ;
+//!   chaque point, seul le reste est accéléré (mode quasi exact) ;
 //! - **sommes préfixées** pour la hauteur moyenne du trajet et les régressions linéaires
 //!   (O(1) au lieu de O(n)).
 //!
@@ -293,18 +293,8 @@ impl<'a> FastRadial<'a> {
 
     /// Affaiblissement aux points `ks` (croissants) : appelle `f(k, perte en dB, angle
     /// d'horizon de l'émetteur)`, perte NaN si ITM échoue. Bien plus rapide que [`Self::loss`]
-    /// point par point : la fin du calcul se fait par paquets, en `f32` (voir `batch.rs`), sauf
-    /// pour `stride` = 1, qui garde le calcul de référence.
+    /// point par point : la fin du calcul se fait par paquets, en `f32` (voir `batch.rs`).
     pub fn losses(&mut self, ks: impl Iterator<Item = usize>, mut f: impl FnMut(usize, f32, f64)) {
-        if self.stride == 1 {
-            for k in ks {
-                match self.loss(k) {
-                    Ok(r) => f(k, r.loss_db as f32, r.intermediate.terrain_theta_hzn[0]),
-                    Err(_) => f(k, f32::NAN, 0.0),
-                }
-            }
-            return;
-        }
         let consts = batch::Consts::new(&self.consts);
         let mut b = Batch::new();
         let mut at = [(0usize, 0.0f64); BATCH];
@@ -598,7 +588,10 @@ mod tests {
     #[test]
     fn losses_match_loss() {
         let xi = 92.66;
-        for (i, z) in profiles().iter().cycle().take(48).enumerate() {
+        let runs = [1, 50].map(|stride| (0..48).map(move |i| (stride, i)));
+        let profiles = profiles();
+        for (stride, i) in runs.into_iter().flatten() {
+            let z = &profiles[i % profiles.len()];
             let p = P2pParams {
                 f_mhz: [20.4, 145.0, 868.0, 5800.0][i % 4],
                 sigma: [0.005, 3.6][i / 4 % 2],
@@ -609,9 +602,9 @@ mod tests {
                 climate: crate::Climate::from_i32(1 + (i % 7) as i32).unwrap(),
                 ..params()
             };
-            let mut reference = FastRadial::new(&p, z, xi, 50, 0.0).unwrap();
+            let mut reference = FastRadial::new(&p, z, xi, stride, 0.0).unwrap();
             let mut seen = 0;
-            let mut fr = FastRadial::new(&p, z, xi, 50, 0.0).unwrap();
+            let mut fr = FastRadial::new(&p, z, xi, stride, 0.0).unwrap();
             fr.losses(2..z.len(), |k, loss, theta| {
                 let r = reference.loss(k).unwrap();
                 assert!(

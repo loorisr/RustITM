@@ -38,12 +38,12 @@ distance to the next:
    sub-profile) and interpolated linearly in between. The last anchor is the end of the
    radial.
 
-5. **Longley-Rice and variability in batches** (N ≥ 2, `crates/itm/src/batch.rs`): the same
+5. **Longley-Rice and variability in batches** (`crates/itm/src/batch.rs`): the same
    formulas in branch-free `f32`, on up to 64 points at a time, which the compiler vectorises
    (8 points at once with AVX2). AVX2 is detected at run time; other x86-64 CPUs run the same
    code without it and get the same result to the bit, only slower. Against the `f64`
    reference, on 2.1 M points with random parameters (20 MHz–20 GHz, all climates and
-   variability modes), the largest difference is 0.003 dB. `N = 1`, the exact mode and
+   variability modes), the largest difference is 0.003 dB. The exact mode and
    `/v1/p2p` keep the `f64` reference code.
 
 ## Measurements
@@ -56,7 +56,7 @@ already loaded. "Contour": pixels that change side of the −120 dBm threshold a
 | Mode | 20 threads | 1 thread | Speed-up (1 thread) | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Exact | 0.72 s | 11.74 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
-| `fast 1` | 0.52 s | 8.12 s | 1.45× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
+| `fast 1` | 0.45 s | 7.54 s | 1.60× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
 | `fast 5` | 0.29 s | | | 0.051 dB | 99.975 % | 99.999 % | 0.0000 % | 6.2 dB | 0.055 % |
 | `fast 10` | 0.22 s | 3.18 s | 3.70× | 0.068 dB | 99.868 % | 99.997 % | 0.0001 % | 7.6 dB | 0.069 % |
 | `fast 20` | 0.19 s | 2.59 s | 4.53× | 0.090 dB | 99.527 % | 99.972 % | 0.0020 % | 14.0 dB | 0.095 % |
@@ -66,7 +66,8 @@ already loaded. "Contour": pixels that change side of the −120 dBm threshold a
 Docker image limited to 4 E-cores (transmitter in Chambéry, `fast 50`, `f32`, HTTP request):
 1.67 s before the batch computation, 0.84 s with it.
 
-The two measurements below predate the batch computation (step 5).
+The `fast 1` row was measured again after `fast 1` moved to the batch computation; the other
+rows are older. The two measurements below predate the batch computation (step 5).
 
 `interp: bilinear` on the same map: exact 1.09 s, `fast 1` 0.82 s (identical result),
 `fast 20` 0.43 s (99.97 % within 3 dB), `fast 50` 0.42 s (99.73 %).
@@ -76,8 +77,8 @@ with 99.95 % of pixels within 3 dB.
 
 Reading:
 
-- `fast 1` gives the same map as the exact mode here (max difference 0.0 dB after rounding to
-  float32); only the summation order of the mean path height differs, at the 1e-12 level.
+- `fast 1` gives the same map as the exact mode here, to within 0.0001 dB (0.0002 dB at most on
+  4 other maps, 40 km, 22 MHz to 5.8 GHz): the difference is the `f32` rounding of step 5.
 - The speed-up levels off from N ≈ 20: what remains (horizons, batch computation, terrain
   profiles) does not depend on N.
 - **Default `N = 50`** for `fast: true`, as in Signal-Server. N = 20 is a little more accurate

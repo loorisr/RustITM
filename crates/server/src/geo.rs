@@ -31,18 +31,43 @@ pub fn bearing(a: LatLon, b: LatLon) -> f64 {
     y.atan2(x).rem_euclid(std::f64::consts::TAU)
 }
 
+/// Grand cercle partant de `a` selon un azimut (rad), sinus et cosinus fixes déjà calculés.
+struct Ray {
+    l1: f64,
+    sin_p1: f64,
+    cos_p1: f64,
+    sin_brg: f64,
+    cos_brg: f64,
+}
+
+impl Ray {
+    fn new(a: LatLon, brg: f64) -> Self {
+        let (sin_p1, cos_p1) = a.lat.to_radians().sin_cos();
+        let (sin_brg, cos_brg) = brg.sin_cos();
+        Self {
+            l1: a.lon.to_radians(),
+            sin_p1,
+            cos_p1,
+            sin_brg,
+            cos_brg,
+        }
+    }
+
+    /// Point à la distance angulaire δ, donnée par (sin δ, cos δ).
+    fn at(&self, (sin_d, cos_d): (f64, f64)) -> LatLon {
+        let sp2 = self.sin_p1 * cos_d + self.cos_p1 * sin_d * self.cos_brg;
+        let p2 = sp2.clamp(-1.0, 1.0).asin();
+        let l2 = self.l1 + (self.sin_brg * sin_d * self.cos_p1).atan2(cos_d - self.sin_p1 * sp2);
+        LatLon {
+            lat: p2.to_degrees(),
+            lon: normalize_lon(l2.to_degrees()),
+        }
+    }
+}
+
 /// Point atteint depuis `a` selon un azimut (rad) et une distance (m).
 pub fn destination(a: LatLon, brg: f64, d: f64) -> LatLon {
-    let delta = d / EARTH_R;
-    let p1 = a.lat.to_radians();
-    let l1 = a.lon.to_radians();
-    let sp2 = p1.sin() * delta.cos() + p1.cos() * delta.sin() * brg.cos();
-    let p2 = sp2.clamp(-1.0, 1.0).asin();
-    let l2 = l1 + (brg.sin() * delta.sin() * p1.cos()).atan2(delta.cos() - p1.sin() * sp2);
-    LatLon {
-        lat: p2.to_degrees(),
-        lon: normalize_lon(l2.to_degrees()),
-    }
+    Ray::new(a, brg).at((d / EARTH_R).sin_cos())
 }
 
 /// Emprise (sud, ouest, nord, est) d'un cercle de rayon `r` (m) — avec une marge.
@@ -84,12 +109,25 @@ pub fn path_tile_keys(a: LatLon, b: LatLon) -> Vec<TileKey> {
     keys
 }
 
+/// (sin, cos) de la distance angulaire des points 0 à `n` d'une radiale au pas `step` (m).
+pub fn step_trig(step: f64, n: usize) -> Vec<(f64, f64)> {
+    (0..=n)
+        .map(|i| (step * i as f64 / EARTH_R).sin_cos())
+        .collect()
+}
+
 /// Profil le long d'une radiale : `n + 1` altitudes espacées de `step` à partir de `a`.
 pub fn radial_profile(tiles: &TileSet, a: LatLon, brg: f64, step: f64, n: usize) -> Vec<f64> {
+    radial_profile_with(tiles, a, brg, &step_trig(step, n))
+}
+
+/// Comme [`radial_profile`], avec les distances de [`step_trig`], communes à toute une carte.
+pub fn radial_profile_with(tiles: &TileSet, a: LatLon, brg: f64, trig: &[(f64, f64)]) -> Vec<f64> {
+    let ray = Ray::new(a, brg);
     let mut last = None;
-    (0..=n)
-        .map(|i| {
-            let p = destination(a, brg, step * i as f64);
+    trig.iter()
+        .map(|&t| {
+            let p = ray.at(t);
             tiles.elevation_near(p.lat, p.lon, &mut last)
         })
         .collect()
