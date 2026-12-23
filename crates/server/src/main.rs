@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
-use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -238,7 +237,6 @@ async fn serve(args: ServeArgs) -> Result<()> {
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Duration::from_secs(args.request_timeout_s.max(1)),
         ))
-        .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 

@@ -79,10 +79,10 @@
         </select>
       </div>
       <div><label>Calcul ITM</label>
-        <select id="cov-fast" title="Exact : calcul de référence à chaque pixel. Quasi exact : horizons accélérés, même résultat (~1,6× plus rapide). Rapide : Δh recalculé tous les 20 pas et une radiale sur 8, interpolé entre deux (~9× plus rapide, 99,9 % des pixels à 3 dB près).">
+        <select id="cov-fast" title="Exact : calcul de référence à chaque pixel. Quasi exact : horizons accélérés, même résultat (~1,7× plus rapide). Rapide : Δh recalculé tous les 20 pas et une radiale sur 8, interpolé entre deux (~20× plus rapide ; 99,9 % des pixels à 3 dB près à 145 MHz, 98,5 % dans le pire cas mesuré, à 868 MHz avec sursol en plaine).">
+          <option value="20">Rapide, approché (×20)</option>
+          <option value="1">Quasi exact (×1,7)</option>
           <option value="0">Exact</option>
-          <option value="1">Quasi exact (×1,6)</option>
-          <option value="20">Rapide, approché (×9)</option>
         </select>
       </div>
       <div><label>Hauteur RX (m)</label><input type="number" id="cov-rx-h" value="2" min="0.5" step="0.5"></div>

@@ -9,9 +9,12 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 
 use crate::coverage::{self, CoverageSpec};
 use crate::dem::{keys_near, Dem};
@@ -58,6 +61,12 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    // Pas de gzip sur les cartes brutes (`f32`, `i16`), que le navigateur accepterait : il durait
+    // plus longtemps que le calcul, sur un seul cœur, pour un tiers d'octets en moins. Les images
+    // sont déjà exclues par défaut.
+    let gzip = CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
+    );
     Router::new()
         .route("/", get(ui_index))
         .route("/ui/{*path}", get(ui_asset))
@@ -68,6 +77,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/elevation", get(elevation_one).post(elevation_many))
         .route("/v1/p2p", post(p2p))
         .route("/v1/coverage", post(coverage_handler))
+        .layer(gzip)
         .with_state(state)
 }
 
@@ -502,6 +512,8 @@ enum Format {
     Json,
     /// float32 little-endian brut, ligne par ligne nord → sud (NaN = pas de donnée)
     F32,
+    /// Comme `f32`, en centièmes dans un int16 (−32768 = pas de donnée) : deux fois plus court
+    I16,
 }
 
 fn d_rx_h() -> f64 {
@@ -683,13 +695,13 @@ async fn coverage_handler(
             Quantity::RxPower => {
                 let (p, gr) = (req.budget.eirp_dbm.unwrap(), req.budget.rx_gain_dbi);
                 grid.data
-                    .iter_mut()
+                    .par_iter_mut()
                     .for_each(|v| *v = rx_power_dbm(p, gr, *v as f64) as f32);
             }
             Quantity::FieldStrength => {
                 let p = req.budget.eirp_dbm.unwrap();
                 grid.data
-                    .iter_mut()
+                    .par_iter_mut()
                     .for_each(|v| *v = field_strength_dbuvm(p, *v as f64, f_mhz) as f32);
             }
         }
@@ -735,11 +747,7 @@ async fn coverage_handler(
                 );
                 raster_out::grid_geotiff(&grid)?
             }
-            Format::F32 => {
-                let mut bytes = Vec::with_capacity(grid.data.len() * 4);
-                for v in &grid.data {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
+            Format::F32 | Format::I16 => {
                 headers.insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
@@ -752,7 +760,11 @@ async fn coverage_handler(
                         "x-bounds, x-unit, x-coverage-stats, x-width, x-height",
                     ),
                 );
-                bytes
+                if req.format == Format::I16 {
+                    raster_out::grid_i16(&grid)
+                } else {
+                    raster_out::grid_f32(&grid)
+                }
             }
             Format::Json => {
                 let values: Vec<Option<f32>> = grid

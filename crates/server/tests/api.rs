@@ -1,5 +1,7 @@
 //! Tests HTTP de `/v1/p2p` et des fichiers de l'interface, sur une tuile synthétique.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
 
 use itm_server::api::{router, AppState, Limits};
@@ -99,5 +101,60 @@ fn own_ui_files_are_revalidated() {
             let r = ureq::get(format!("{url}{path}")).call().unwrap();
             assert_eq!(r.headers()["cache-control"], want, "{path}");
         }
+    });
+}
+
+/// Requête HTTP brute qui accepte le gzip : (en-têtes, corps). `ureq` décompresse la réponse et
+/// retire l'en-tête `content-encoding`, justement à vérifier ici.
+fn raw_request(url: &str, request: &str, body: &str) -> (String, Vec<u8>) {
+    let mut s = TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+    write!(
+        s,
+        "{request} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\naccept-encoding: gzip\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut all = Vec::new();
+    s.read_to_end(&mut all).unwrap();
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8(all[..end].to_vec()).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    (head, all[end..].to_vec())
+}
+
+/// Une carte brute n'est pas recompressée, même si le client l'accepte (le gzip durait plus que
+/// le calcul) ; `i16` donne les mêmes valeurs que `f32`, en centièmes. Le reste est compressé.
+#[test]
+fn raw_maps_are_not_gzipped() {
+    with_server(|url| {
+        let map = |format: &str| {
+            let body = json!({
+                "tx": {"lat": 45.5, "lon": 5.5, "height_m": 20}, "radius_km": 5, "fast": true,
+                "frequency_mhz": 446, "eirp_dbm": 50, "output": "rx_power", "format": format,
+            });
+            let (head, bytes) = raw_request(url, "POST /v1/coverage", &body.to_string());
+            assert!(!head.contains("content-encoding"), "{format} : {head}");
+            bytes
+        };
+        let f32s: Vec<f32> = map("f32")
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let i16s: Vec<i16> = map("i16")
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32s.len(), i16s.len());
+        assert!(f32s.iter().any(|v| v.is_finite()));
+        for (a, b) in f32s.iter().zip(i16s) {
+            if a.is_nan() {
+                assert_eq!(b, i16::MIN);
+            } else {
+                assert!((a - f32::from(b) / 100.0).abs() < 0.0051, "{a} {b}");
+            }
+        }
+        let (head, _) = raw_request(url, "GET /ui/app.js", "");
+        assert!(head.contains("content-encoding: gzip"), "{head}");
     });
 }
