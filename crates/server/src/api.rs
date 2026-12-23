@@ -526,7 +526,7 @@ struct CoverageRequest {
     /// `nearest` (défaut, un appel ITM par pixel) ou `bilinear` (ancien rendu lissé)
     #[serde(default)]
     interp: coverage::Interp,
-    /// ITM rapide, approché : absent / `false` / 0 = exact (défaut) ; `true` = N=50 ;
+    /// ITM rapide, approché : absent / `false` / 0 = exact (défaut) ; `true` = N=20 ;
     /// entier N ≥ 1 = Δh recalculé tous les N pas (1 : quasi exact)
     #[serde(default)]
     fast: FastOpt,

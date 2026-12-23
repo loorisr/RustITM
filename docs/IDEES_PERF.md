@@ -17,36 +17,47 @@ exact.
 | Position exacte tous les 16 points, azimut des pixels vectorisé | `fast` ≥ 2 | −6 à −7 % |
 | Enveloppe des horizons reconstruite à 2 % d'écart de courbure (0,4 % avant) | `fast` ≥ 2 | −4 à −5 % |
 | Ns et γe recalculés quand la hauteur moyenne bouge de 20 m | `fast` ≥ 2 | −3 à −4 % |
+| Relief lu par segments de 16 points | `fast` ≥ 2 | environ −10 % |
+| Horizons simplifiés dans le calcul des ancres de Δh | `fast` ≥ 2 | environ −7 % |
+| Ancres de Δh partagées entre radiales voisines (une sur 8 dès N = 20) | `fast` ≥ 5 | −15 % pour `fast 50` |
 
-Pour `fast 50`, l'ensemble des simplifications réservées à `fast` ≥ 2 passe l'écart moyen de
-0,147 à 0,158 dB, et l'écart maximal (pixels isolés) de 13,0 à 22,6 dB.
+Les trois dernières lignes rendent un pas court presque gratuit, d'où le nouveau défaut
+`fast: true` = 20 au lieu de 50. Cartes de 100 km sur 4 cœurs E :
 
-## À faire : gagner en perdant de la fidélité
-
-Mesuré avec un prototype, en plus des simplifications ci-dessus :
-
-| Variante de `fast 50` | Temps | Écart moyen | ≤ 3 dB | > 6 dB |
+| | Temps | Écart moyen | ≤ 3 dB | > 6 dB |
 |---|---:|---:|---:|---:|
-| Telle quelle | 420 ms | 0,16 dB | 99,7 % | 0,03 % |
-| Un pas calculé sur 2, l'autre interpolé | 369 ms | 0,83 dB | 92,6 % | 2,8 % |
-| 3600 radiales au lieu de 7200 | 260 ms | 0,90 dB | 92,1 % | 2,8 % |
-| Les deux | 210 ms | 1,35 dB | 87,1 % | 4,8 % |
-| `downsample: 2` | 122 ms | 2,45 dB | 76,8 % | 9,8 % |
+| Alpes, ancien défaut (50) | 420 ms | 0,158 dB | 99,71 % | 0,031 % |
+| Alpes, nouveau défaut (20) | 300 ms | 0,114 dB | 99,96 % | 0,006 % |
+| Beauce, ancien défaut (50) | 428 ms | 0,159 dB | 99,91 % | 0,009 % |
+| Beauce, nouveau défaut (20) | 294 ms | 0,150 dB | 99,95 % | 0,005 % |
 
-- **3600 radiales** : le meilleur compromis, disponible sans changer le code avec
-  `MAX_RADIALS=3600`. Une option par requête serait plus souple.
-- **Un pas sur 2** : à coder ; moins intéressant que de réduire les radiales.
-- **`downsample: 2`** : existe déjà, à garder pour les aperçus.
+Restent quelques pixels isolés très faux (22 dB sur la carte des Alpes, jusqu'à 50 dB avec
+sursol à 868 MHz), sans cause unique identifiée : voir [FAST_MODE.md](FAST_MODE.md).
 
-## À faire : gagner sans perdre de fidélité (non testé)
+## Moins de points calculés : coûteux en fidélité
+
+Mesuré avant le partage des ancres, avec `fast 50`. Le terrain change tout : ces variantes,
+acceptables dans les Alpes, ne le sont pas en plaine.
+
+| Variante | Temps (Alpes) | ≤ 3 dB Alpes | ≤ 3 dB Beauce | ≤ 3 dB Toulouse | > 6 dB Beauce |
+|---|---:|---:|---:|---:|---:|
+| Telle quelle | 420 ms | 99,7 % | 99,9 % | 99,9 % | 0,01 % |
+| 3600 radiales (`MAX_RADIALS=3600`) | 260 ms | 92,1 % | 83,7 % | 82,3 % | 8,2 % |
+| `downsample: 2` | 122 ms | 76,8 % | 61,4 % | 55,0 % | 21,4 % |
+
+- **3600 radiales** : déconseillé. Une version précédente de ce document le recommandait, sur la
+  foi de la seule carte des Alpes.
+- **`downsample: 2`** : à garder pour les aperçus.
+
+## À faire (non testé)
 
 - **Δh en `fast 1` et en mode exact** : environ 0,9 µs par appel, soit à peu près 60 % du temps
   de `fast 1`. Vectoriser le rééchantillonnage et la sélection des quantiles.
 - **`fast 1` par défaut** : ×1,6 à ×1,7 par rapport au mode exact, pour 0,008 dB d'écart au plus
   sur les cartes testées. `fast: 0` resterait la référence.
-- **Analyse du relief en `fast` ≥ 2** (`profile_at`) : elle pesait bien plus que le calcul de
-  perte (environ 18 % du temps) avant les simplifications. Vectoriser la fin de `QuickPfl`
-  (hauteurs effectives, horizons terre lisse) dans `batch.rs`.
+- **Analyse du relief en `fast` ≥ 2** (`profile_at`) : vectoriser la fin de `QuickPfl`
+  (hauteurs effectives, horizons terre lisse) dans `batch.rs`. Sur un cœur E, hors Δh, elle
+  coûte environ 90 ns par point, autant que le calcul de perte.
 - **Mesurer sur un vrai N100, dans l'image Docker** : mémoire, cache et bibliothèque C (musl)
   diffèrent.
 
@@ -57,4 +68,6 @@ Mesuré avec un prototype, en plus des simplifications ci-dessus :
 | Compiler pour `x86-64-v3` | presque aucun gain en mode rapide, mode exact 12 à 19 % plus lent (cœurs P) |
 | Instructions FMA dans `batch.rs` | 2 % au mieux |
 | `fast: 200` | 5 % de gain sur `fast 50`, écart moyen doublé (0,32 dB) |
+| Un pas sur 2 interpolé | −12 % de temps, 92,6 % des pixels à 3 dB près dans les Alpes, 87 % en Beauce (simulation) |
+| N'interpoler que là où les pixels voisins sont d'accord (à 3 dB près) | simulation : il reste 61 à 86 % des pixels à calculer, avant le surcoût des passes |
 | Tolérance de courbure de 10 % | 1 % de mieux que 2 % |
