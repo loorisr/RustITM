@@ -11,7 +11,7 @@ option. It only affects coverage maps; `/v1/p2p` always runs the exact reference
 | `true` | fast | `N = 20` (Signal-Server's default is 50) |
 
 The code is in `crates/itm/src/fast.rs` (`itm::FastRadial`), `walk.rs` (terrain analysis for
-`N` ≥ 2) and `batch.rs` (loss).
+`N` ≥ 2), `delta_h.rs` (Δh) and `batch.rs` (loss).
 
 ## What changes
 
@@ -52,6 +52,13 @@ distance to the next:
    than between two anchors. A first pass computes the anchors on one radial out of `2N/5`
    (at most 8), and the others interpolate them in azimuth.
 
+   **Vectorised Δh** (all fast modes, `delta_h.rs`): the profile resampled at 35 to 245 points,
+   the linear fit and the 10 % and 90 % quantiles are computed in `f32`, 8 points at a time with
+   AVX2. Each quantile is searched for in a narrow band around the previous one, and the band is
+   moved when it misses. The quantiles are the reference's, to within the `f32` rounding of the
+   elevations and positions: less than 2 cm on Δh. The exact mode and `/v1/p2p` keep the `f64`
+   code, identical to the reference to the bit.
+
 5. **Longley-Rice and variability in batches** (`crates/itm/src/batch.rs`): the same
    formulas in branch-free `f32`, on up to 64 points at a time, which the compiler vectorises
    (8 points at once with AVX2). For `N` ≥ 2 the divisions, roots and exponentials of the
@@ -61,8 +68,11 @@ distance to the next:
    when all three quantiles are 50 % (they are zero). AVX2 is detected at run time; other
    x86-64 CPUs run the same code without it and get the same result to the bit, only slower.
    Against the `f64` reference, on 2.2 M points with random parameters (20 MHz–20 GHz, all
-   climates and variability modes), the largest difference is 0.004 dB. The exact mode and
-   `/v1/p2p` keep the `f64` reference code.
+   climates and variability modes), the largest difference is 0.004 dB, Δh included. ITM itself
+   is discontinuous in places: there, a rounding error can land on the other side of a jump (2
+   points out of 7.8 M on the Beauce map, 0.6 dB at worst, where the reference jumps just as much
+   when the antenna is raised by 10 µm). The exact mode and `/v1/p2p` keep the `f64` reference
+   code.
 6. **Approximate geometry** (N ≥ 2, `geo.rs` and `coverage.rs`): positions along a radial are
    exact every 16 points and interpolated in between (less than 1 m off). Each of these
    16-point segments is read from the DEM in one direct loop when it lies inside one tile. The
@@ -77,15 +87,19 @@ ratios, not the milliseconds**. The mode has not been timed on a real N100 since
 
 | Mode | 4 threads | Speed-up | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Exact | 7.53 s | 1.0× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
-| `fast 1` | 4.18 s | 1.8× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0.001 % |
-| `fast 5` | 0.79 s | 9.6× | 0.074 dB | 99.644 % | 99.970 % | 0.0098 % | 26.1 dB | 0.106 % |
-| `fast 10` | 0.41 s | 18.5× | 0.092 dB | 99.536 % | 99.968 % | 0.0099 % | 26.1 dB | 0.120 % |
-| **`fast 20`** | 0.31 s | **24.6×** | 0.121 dB | 99.190 % | **99.944 %** | 0.0116 % | 26.1 dB | 0.154 % |
-| `fast 50` | 0.29 s | 26.1× | 0.173 dB | 97.807 % | 99.700 % | 0.0373 % | 26.2 dB | 0.239 % |
-| `fast 100` | 0.29 s | 25.8× | 0.247 dB | 95.646 % | 99.303 % | 0.1393 % | 24.3 dB | 0.365 % |
+| Exact | 7.79 s | 1.0× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
+| `fast 1` | 1.86 s | 4.2× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0.000 % |
+| `fast 5` | 0.44 s | 17.8× | 0.074 dB | 99.644 % | 99.970 % | 0.0098 % | 26.1 dB | 0.106 % |
+| `fast 10` | 0.31 s | 25.1× | 0.092 dB | 99.536 % | 99.968 % | 0.0099 % | 26.1 dB | 0.120 % |
+| **`fast 20`** | 0.28 s | **27.9×** | 0.121 dB | 99.190 % | **99.944 %** | 0.0116 % | 26.1 dB | 0.154 % |
+| `fast 50` | 0.28 s | 27.6× | 0.173 dB | 97.807 % | 99.700 % | 0.0373 % | 26.2 dB | 0.239 % |
+| `fast 100` | 0.29 s | 27.1× | 0.247 dB | 95.646 % | 99.303 % | 0.1393 % | 24.3 dB | 0.365 % |
 
-`fast 20` against the previous version, on the same machine (median, computation only):
+Vectorising Δh changed the times and nothing else: `fast 1` became 2 to 2.4 times faster, `fast 5`
+1.7 times, and `fast 20` takes 6 to 8 % less.
+
+`fast 20` before and after `walk.rs` and the split batches, on the same machine (median,
+computation only, Δh not yet vectorised):
 
 | Map | Time before | Time now | Mean error | ≤3 dB | >6 dB |
 |---|---:|---:|---:|---:|---:|
@@ -98,9 +112,18 @@ ratios, not the milliseconds**. The mode has not been timed on a real N100 since
 | Alps, 2.4 GHz, 40 km | 85 ms | 60 ms | 0.076 → 0.080 dB | 99.911 → 99.910 % | 0.0329 → 0.0332 % |
 
 The weak spot is flat country at 868 MHz with clutter: only 79 % of pixels are within 1 dB there,
-before and after. It comes from interpolating Δh, not from the terrain analysis.
+before and after. It comes from interpolating Δh, not from the terrain analysis. A smaller `N`
+helps, and costs little now that Δh is vectorised:
 
-The whole HTTP request, with the statically linked binary of the Docker image (Alps, 100 km):
+| Map | `fast 20`: time, ≤3 dB | `fast 10`: time, ≤3 dB | `fast 1`: time |
+|---|---:|---:|---:|
+| Beauce, 868 MHz, 15 m clutter | 130 ms, 98.50 % | 143 ms, 99.54 % | 0.76 s |
+| Beauce, 145 MHz | 293 ms, 99.949 % | 315 ms, 99.961 % | 1.86 s |
+| Alps, 145 MHz | 293 ms, 99.944 % | 327 ms, 99.968 % | 1.92 s |
+| Alps, 2.4 GHz | 59 ms, 99.910 % | 65 ms, 99.979 % | 0.33 s |
+
+The whole HTTP request, with the statically linked binary of the Docker image (Alps, 100 km,
+`fast 20`, Δh not yet vectorised):
 
 | Format, `accept-encoding: gzip` | Before | Now | Size before | Size now |
 |---|---:|---:|---:|---:|
