@@ -16,10 +16,12 @@
 //!   (O(1) au lieu de O(n)).
 //!
 //! Le reste (Longley-Rice, variabilité) est le calcul de référence avec [`FastRadial::loss`], et
-//! sa version vectorisée en `f32` (`batch.rs`) avec [`FastRadial::losses`].
+//! sa version vectorisée en `f32` (`batch.rs`) avec [`FastRadial::losses`]. Pour `N` ≥ 2,
+//! `losses` approche aussi l'analyse du relief (`walk.rs`).
 
-use crate::batch::{self, Batch, BATCH};
+use crate::batch::{self, Batch, Kind, BATCH};
 use crate::core::{compute_delta_h_hinted, fdim, quick_pfl_finish, DeltaHHint, QuickPflOut};
+use crate::walk::{Relief, Walker};
 use crate::Warnings;
 use crate::{
     finish, raise_clutter, refractivity, validate, ItmError, LinkConsts, P2pParams, P2pResult,
@@ -29,12 +31,7 @@ use crate::{
 pub const FAST_DEFAULT_STRIDE: u32 = 20;
 
 /// Écart relatif de courbure (`1/2a`) au-delà duquel l'enveloppe convexe est reconstruite.
-/// Plus large en mode approché (Δh interpolé), où l'effet est négligeable devant celui de Δh.
-pub const QC_REBUILD_TOL: f64 = 1e-3;
-const QC_REBUILD_TOL_APPROX: f64 = 2e-2;
-
-/// En mode approché, écart de hauteur moyenne (m) au-delà duquel Ns et γe sont recalculés.
-const H_SYS_TOL_M: f64 = 20.0;
+const QC_REBUILD_TOL: f64 = 1e-3;
 
 const NO_HORIZON: (f64, f64, usize) = (f64::NEG_INFINITY, 0.0, 1);
 
@@ -50,9 +47,8 @@ pub struct FastRadial<'a> {
     z: Vec<f64>,
     xi: f64,
     stride: usize,
-    /// `s0[i]` = Σ z[j], `s1[i]` = Σ j·z[j], pour j < i
-    s0: Vec<f64>,
-    s1: Vec<f64>,
+    /// `sums[i]` = (Σ z[j], Σ j·z[j]) pour j < i
+    sums: Vec<(f64, f64)>,
     /// Distance du point i à l'émetteur, accumulée comme dans `find_horizons` (`d += xi`)
     d_tx: Vec<f64>,
     /// Enveloppe convexe supérieure des points intérieurs `1..added`, pour la courbure `qc_ref`
@@ -67,8 +63,6 @@ pub struct FastRadial<'a> {
     anchor_hint: DeltaHHint,
     /// Δh aux ancres (indice m → ancre m·stride), NaN = pas encore calculé
     anchors: Vec<f64>,
-    /// Dernière réfractivité calculée : (hauteur moyenne, γe, Ns)
-    refr: (f64, f64, f64),
     /// Horizon de l'émetteur à la dernière ancre : (angle, distance, points déjà vus)
     anchor_hzn: (f64, f64, usize),
 }
@@ -90,17 +84,14 @@ impl<'a> FastRadial<'a> {
         }
         let z = raise_clutter(ground, clutter_m);
         let n = z.len();
-        let mut s0 = Vec::with_capacity(n + 1);
-        let mut s1 = Vec::with_capacity(n + 1);
+        let mut sums = Vec::with_capacity(n + 1);
         let mut d_tx = Vec::with_capacity(n);
         let (mut a, mut b, mut d) = (0.0, 0.0, 0.0);
-        s0.push(0.0);
-        s1.push(0.0);
+        sums.push((0.0, 0.0));
         for (j, &v) in z.iter().enumerate() {
             a += v;
             b += j as f64 * v;
-            s0.push(a);
-            s1.push(b);
+            sums.push((a, b));
             d_tx.push(d);
             d += xi;
         }
@@ -113,8 +104,7 @@ impl<'a> FastRadial<'a> {
             z,
             xi,
             stride,
-            s0,
-            s1,
+            sums,
             d_tx,
             hull: Vec::new(),
             hull_y: Vec::new(),
@@ -125,7 +115,6 @@ impl<'a> FastRadial<'a> {
             hint: DeltaHHint::default(),
             anchor_hint: DeltaHHint::default(),
             anchors: vec![f64::NAN; (n - 1) / stride + 2],
-            refr: (f64::NAN, 0.0, 0.0),
             anchor_hzn: NO_HORIZON,
         })
     }
@@ -141,11 +130,11 @@ impl<'a> FastRadial<'a> {
         let p10 = (0.1 * np as f64) as usize;
         // Trajet court : le point récepteur, sans sursol, entre dans la moyenne.
         let top = if p10 == 0 {
-            self.s0[np] + self.ground[np]
+            self.sums[np].0 + self.ground[np]
         } else {
-            self.s0[np - p10 + 1]
+            self.sums[np - p10 + 1].0
         };
-        (top - self.s0[p10]) / (np - 2 * p10 + 1) as f64
+        (top - self.sums[p10].0) / (np - 2 * p10 + 1) as f64
     }
 
     /// `LinearLeastSquaresFit` sur `z[0..=np]`, par sommes préfixées.
@@ -165,7 +154,10 @@ impl<'a> FastRadial<'a> {
         let (a, b) = (i_start as usize, i_end as usize);
         // Points intérieurs a+1 ..= b-1, de poids (mid0 + j - a)
         let (t0, t1) = if b > a + 1 {
-            (self.s0[b] - self.s0[a + 1], self.s1[b] - self.s1[a + 1])
+            {
+                let (hi, lo) = (self.sums[b], self.sums[a + 1]);
+                (hi.0 - lo.0, hi.1 - lo.1)
+            }
         } else {
             (0.0, 0.0)
         };
@@ -201,12 +193,7 @@ impl<'a> FastRadial<'a> {
 
     /// Met l'enveloppe à jour pour les points intérieurs `1..np`, à la courbure `qc`.
     fn advance(&mut self, np: usize, qc: f64) {
-        let tol = if self.stride == 1 {
-            QC_REBUILD_TOL
-        } else {
-            QC_REBUILD_TOL_APPROX
-        };
-        let drift = (qc - self.qc_ref).abs() > tol * qc;
+        let drift = (qc - self.qc_ref).abs() > QC_REBUILD_TOL * qc;
         if drift || np < self.added || self.qc_ref.is_nan() {
             if !self.qc_ref.is_nan() {
                 self.rebuilds += 1;
@@ -253,21 +240,16 @@ impl<'a> FastRadial<'a> {
             theta[0] = t;
             d_hzn[0] = self.d_tx[i];
         }
-        // Choix du point avec la distance directe. `stride` = 1 : angle et distance recalculés
-        // avec la distance accumulée exactement comme la référence, car un écart d'arrondi change
-        // les indices tronqués des régressions. Mode approché : distance directe, bien moins
-        // coûteuse, et écart négligeable devant celui de Δh.
+        // Choix du point avec la distance directe ; angle et distance recalculés avec la distance
+        // accumulée exactement comme la référence, car un écart d'arrondi change les indices
+        // tronqués des régressions.
         let t_rx = |i: usize, dr: f64| -(z_rx - z[i]) / dr - dr / (2.0 * a_e);
         let m = climb(&self.hull, self.tangent[1].min(n - 1), |i| {
             t_rx(i, (np - i) as f64 * xi)
         });
         self.tangent[1] = m;
         let i = self.hull[m] as usize;
-        let dr = if self.stride == 1 {
-            repeated_sub(d, xi, i)
-        } else {
-            (np - i) as f64 * xi
-        };
+        let dr = repeated_sub(d, xi, i);
         let t = t_rx(i, dr);
         if t > theta[1] {
             theta[1] = t;
@@ -345,31 +327,66 @@ impl<'a> FastRadial<'a> {
     }
 
     /// Affaiblissement aux points `ks` (croissants) : appelle `f(k, perte en dB, angle
-    /// d'horizon de l'émetteur)`, perte NaN si ITM échoue. Bien plus rapide que [`Self::loss`]
-    /// point par point : la fin du calcul se fait par paquets, en `f32` (voir `batch.rs`).
+    /// d'horizon de l'émetteur)`, perte NaN si ITM échoue ; l'ordre des appels n'est pas
+    /// garanti. Bien plus rapide que [`Self::loss`] point par point : la fin du calcul se fait
+    /// par paquets, en `f32` (voir `batch.rs`), et pour `stride` ≥ 2 l'analyse du relief est
+    /// approchée (voir `walk.rs`).
     pub fn losses(&mut self, ks: impl Iterator<Item = usize>, mut f: impl FnMut(usize, f32, f64)) {
         let consts = batch::Consts::new(&self.consts);
-        let mut b = Batch::new();
-        let mut at = [(0usize, 0.0f64); BATCH];
         let mut out = [0.0f32; BATCH];
-        let mut flush = |b: &mut Batch, at: &[(usize, f64); BATCH]| {
-            b.loss(&consts, &mut out);
-            for (&(k, theta), &v) in at.iter().zip(&out).take(b.len()) {
+        let mut flush = |q: &mut Queue| {
+            q.batch.loss(q.kind, &consts, &mut out);
+            for (&(k, theta), &v) in q.at.iter().zip(&out).take(q.batch.len()) {
                 f(k, v, theta);
             }
-            b.clear();
+            q.batch.clear();
         };
+        // Trois variables et non un tableau : 7 Ko chacune, à ne pas déplacer à chaque radiale.
+        let mut ready = Queue::new(Kind::Ready);
+        let mut blocked = Queue::new(Kind::Blocked);
+        let mut clear = Queue::new(Kind::Clear);
+        let mut walker = Walker::new(self.p.n0, self.xi, self.consts.h);
+        // Ancres de Δh qui encadrent k : (début, fin, Δh au début, pente par pas)
+        let mut span = (0, 0, 0.0, 0.0);
         for k in ks {
-            let Ok((qp, gamma_e, n_s)) = self.profile(k) else {
-                continue;
+            let q = if self.stride > 1 && k > self.stride && k < self.z.len() {
+                if k > span.1 {
+                    span = self.anchor_span(k);
+                }
+                let relief = Relief {
+                    ground: self.ground,
+                    z: &self.z,
+                    sums: &self.sums,
+                };
+                let delta_h = span.2 + span.3 * (k - span.0) as f64;
+                let t = walker.terrain(relief, k, delta_h);
+                let q = if t.blocked { &mut blocked } else { &mut clear };
+                q.at[q.batch.len()] = (k, t.tx_theta);
+                q.batch.push_terrain(&t);
+                q
+            } else {
+                let Ok((qp, gamma_e, n_s)) = self.profile(k) else {
+                    continue;
+                };
+                ready.at[ready.batch.len()] = (k, qp.terrain_theta_hzn[0]);
+                ready.batch.push(&qp, 1.0 / gamma_e, n_s);
+                &mut ready
             };
-            at[b.len()] = (k, qp.terrain_theta_hzn[0]);
-            b.push(&qp, 1.0 / gamma_e, n_s);
-            if b.len() == BATCH {
-                flush(&mut b, &at);
+            if q.batch.len() == BATCH {
+                flush(q);
             }
         }
-        flush(&mut b, &at);
+        for q in [&mut ready, &mut blocked, &mut clear] {
+            flush(q);
+        }
+    }
+
+    /// Ancres (a, b] qui encadrent `k` > `stride` : (a, b, Δh en a, pente par pas).
+    fn anchor_span(&mut self, k: usize) -> (usize, usize, f64, f64) {
+        let a = (k - 1) / self.stride * self.stride;
+        let b = (a + self.stride).min(self.z.len() - 1);
+        let (va, vb) = (self.anchor(a), self.anchor(b));
+        (a, b, va, (vb - va) / (b - a) as f64)
     }
 
     /// Analyse du sous-profil `[0..=k]` : (paramètres du profil, γe, Ns).
@@ -405,13 +422,7 @@ impl<'a> FastRadial<'a> {
         let p = self.p;
         let xi = self.xi;
         let h = [p.h_tx_m, p.h_rx_m];
-        let h_sys = self.h_sys(np);
-        let reuse = self.stride > 1 && (h_sys - self.refr.0).abs() < H_SYS_TOL_M;
-        if !reuse {
-            let (gamma_e, n_s) = refractivity(p.n0, h_sys);
-            self.refr = (h_sys, gamma_e, n_s);
-        }
-        let (_, gamma_e, n_s) = self.refr;
+        let (gamma_e, n_s) = refractivity(p.n0, self.h_sys(np));
         let a_e = 1.0 / gamma_e;
         let d = np as f64 * xi;
         let (theta, d_hzn) = self.horizons(np, a_e);
@@ -436,6 +447,24 @@ impl<'a> FastRadial<'a> {
             |a, b| self.lls(np, a, b),
         );
         (qp, gamma_e, n_s)
+    }
+}
+
+/// Points en attente d'un calcul par paquet : (k, angle d'horizon de l'émetteur) de chacun.
+struct Queue {
+    kind: Kind,
+    batch: Batch,
+    at: [(usize, f64); BATCH],
+}
+
+impl Queue {
+    #[inline(always)]
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            batch: Batch::new(),
+            at: [(0, 0.0); BATCH],
+        }
     }
 }
 
@@ -644,12 +673,15 @@ mod tests {
     }
 
     /// Le calcul par paquets (`f32`) suit la référence, dans tous les modes de variabilité et
-    /// aussi là où la terre lisse sort de son domaine (20 MHz sur sol très conducteur).
+    /// aussi là où la terre lisse sort de son domaine (20 MHz sur sol très conducteur). Avec
+    /// N = 1, le relief est analysé comme dans la référence ; avec N = 50, il l'est de façon
+    /// approchée et quelques points s'en écartent.
     #[test]
     fn losses_match_loss() {
         let xi = 92.66;
         let runs = [1, 50].map(|stride| (0..48).map(move |i| (stride, i)));
         let profiles = profiles();
+        let (mut n, mut off) = (0usize, 0usize);
         for (stride, i) in runs.into_iter().flatten() {
             let z = &profiles[i % profiles.len()];
             let p = P2pParams {
@@ -667,15 +699,53 @@ mod tests {
             let mut fr = FastRadial::new(&p, z, xi, stride, 0.0).unwrap();
             fr.losses(2..z.len(), |k, loss, theta| {
                 let r = reference.loss(k).unwrap();
-                assert!(
-                    (f64::from(loss) - r.loss_db).abs() < 0.01,
-                    "k={k} {p:?}: {loss} vs {}",
-                    r.loss_db
-                );
-                assert_eq!(theta, r.intermediate.terrain_theta_hzn[0]);
+                let e = (f64::from(loss) - r.loss_db).abs();
+                let theta_ref = r.intermediate.terrain_theta_hzn[0];
+                if stride == 1 {
+                    assert!(e < 0.01, "k={k} {p:?}: {loss} vs {}", r.loss_db);
+                    assert_eq!(theta, theta_ref);
+                } else {
+                    n += 1;
+                    off += usize::from(e > 0.5 || e.is_nan());
+                    assert!((theta - theta_ref).abs() < 1e-4);
+                }
                 seen += 1;
             });
             assert_eq!(seen, z.len() - 2);
+        }
+        assert!((off as f64) < 0.01 * n as f64, "{off}/{n}");
+    }
+
+    /// Même comparaison à N = 1, sur des paramètres tirés au hasard dans tout le domaine d'ITM.
+    #[test]
+    fn losses_match_loss_random() {
+        let mut st = 0xabcdef12345u64;
+        let profiles = profiles();
+        for i in 0..60 {
+            let mut lin = |a: f64, b: f64| a + (b - a) * rng(&mut st);
+            let mut log = |a: f64, b: f64| lin(a.ln(), b.ln()).exp();
+            let p = P2pParams {
+                h_tx_m: log(0.5, 300.0),
+                h_rx_m: log(0.5, 100.0),
+                f_mhz: log(20.0, 20e3),
+                epsilon: log(4.0, 81.0),
+                sigma: log(0.001, 5.0),
+                n0: lin(250.0, 400.0),
+                time: lin(1.0, 99.0),
+                location: lin(1.0, 99.0),
+                situation: lin(1.0, 99.0),
+                climate: crate::Climate::from_i32(lin(1.0, 8.0) as i32).unwrap(),
+                mdvar: lin(0.0, 4.0) as i32 + 10 * lin(0.0, 4.0) as i32,
+                ..params()
+            };
+            let z = &profiles[i % profiles.len()];
+            let mut reference = FastRadial::new(&p, z, 92.66, 1, 0.0).unwrap();
+            let mut fr = FastRadial::new(&p, z, 92.66, 1, 0.0).unwrap();
+            fr.losses(2..z.len(), |k, loss, _| {
+                let want = reference.loss(k).unwrap().loss_db;
+                let e = (f64::from(loss) - want).abs();
+                assert!(e < 0.01, "k={k} {p:?}: {loss} vs {want}");
+            });
         }
     }
 
