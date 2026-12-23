@@ -159,14 +159,14 @@ curl -X POST localhost:8080/v1/coverage -H 'content-type: application/json' -o c
 | `radius_km` | *required* | ≤ `MAX_RADIUS_KM` |
 | `downsample` | `1` | 1 = native GLO-90 grid; 2, 4… (max 8) = one GLO-90 pixel out of N, for a quick preview |
 | `interp` | `nearest` | `nearest` = one ITM call per pixel, at the nearest (radial, step) point (fastest); `bilinear` = ITM at every step of every radial, then bilinear interpolation (smoother, ~1.7× more ITM calls) |
-| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = Δh still computed at every point (within 0.01 dB of exact on the test maps, ~1.6× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between, also between neighbouring radials; `true` = `20` (~9–16× faster, 99.95 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
+| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = Δh still computed at every point (within 0.01 dB of exact on the test maps, ~1.7× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between, also between neighbouring radials; `true` = `20` (~20× faster; 99.9 % of pixels within 3 dB on most test maps, 98.5 % on the worst one: flat country at 868 MHz with clutter). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
 | `rx_height_m` | `2` | |
 | `output` | `path_loss` | `path_loss` (dB), `rx_power` (dBm), `field_strength` (dBµV/m). The last two need `eirp_dbm` |
-| `format` | `png` | `png` (RGBA, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json` (limited to 1,000,000 pixels), `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers) |
+| `format` | `png` | `png` (8-bit palette, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json` (limited to 1,000,000 pixels), `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers), `i16` (same layout, little-endian int16 in hundredths of the unit, −32768 = no data; half the size of `f32`, values beyond ±327.67 are clamped) |
 | `color_weak`, `color_strong` | depends on `output` | PNG palette bounds |
 | `png_alpha` | `200` | PNG opacity |
 
-Response headers give `x-bounds` (`west,south,east,north`, ready for a Leaflet `L.imageOverlay`), `x-unit` and `x-coverage-stats` (radials, ITM calls, duration, and `missing_tiles` when the DEM lacked some of them). If the client disconnects, the blocking coverage job notices at the next radial and stops; its concurrency slot is only released when the job (including PNG/GeoTIFF encoding) has really finished.
+`f32` and `i16` are never gzipped: compressing them on the fly took longer than computing the map. Response headers give `x-bounds` (`west,south,east,north`, ready for a Leaflet `L.imageOverlay`), `x-unit` and `x-coverage-stats` (radials, ITM calls, duration, and `missing_tiles` when the DEM lacked some of them). If the client disconnects, the blocking coverage job notices at the next radial and stops; its concurrency slot is only released when the job (including PNG/GeoTIFF encoding) has really finished.
 
 **Grid.** The output grid is the GLO-90 grid: 3″ in latitude (≈ 93 m). In longitude the step is 3″ below 50° latitude, then 4.5″, 6″, 9″, 15″ and 30″ towards the poles, matching the Copernicus tiles. Coverage pixel centres coincide with DEM pixel centres (checked with GDAL). The radial step is 3″ (≈ 93 m).
 
@@ -179,7 +179,7 @@ Compared with a direct `/v1/p2p` call to the pixel centre (400 random pixels, Al
 
 **Measured performance** (20 threads, real GLO-90 tiles): at 45.5° N on the native grid, a 100 km radius gives a 3081 × 2161 px grid (5.2 M pixels in the disk). `nearest` makes 4.5 M ITM calls in 0.75 s; `bilinear` makes 7.8 M in 1.07 s (Intel Core Ultra 7 265K, 8 P + 12 E cores). On one thread: 12.2 s and 17.8 s, about 2.3–2.7 µs per ITM call. Along each radial, the terrain irregularity Δh is computed with a hint carried from one distance to the next (the 10 % / 90 % quantiles move little between neighbouring points); results are bit-identical to the reference algorithm. The work is parallelised per radial with rayon, so time scales roughly with the number of cores.
 
-With `fast: true` (N = 20) the same `nearest` map takes 0.08 s on 20 threads and 0.71 s on one thread (16× faster than exact), with 99.95 % of pixels within 3 dB of the exact result. This mode uses AVX2 when the CPU has it. See [docs/FAST_MODE.md](docs/FAST_MODE.md), including an older [comparison with Signal-Server](docs/FAST_MODE.md#comparison-with-signal-server). Further speed-up ideas, with measurements: [docs/IDEES_PERF.md](docs/IDEES_PERF.md) (in French).
+With `fast: true` (N = 20) the same `nearest` map took 0.08 s on 20 threads and 0.71 s on one thread; the calculation has since become about 1.5× faster (24× faster than exact, measured on another machine), with 99.94 % of pixels within 3 dB of the exact result. This mode uses AVX2 when the CPU has it. See [docs/FAST_MODE.md](docs/FAST_MODE.md), including an older [comparison with Signal-Server](docs/FAST_MODE.md#comparison-with-signal-server). Further speed-up ideas, with measurements: [docs/IDEES_PERF.md](docs/IDEES_PERF.md) (in French).
 
 ### Elevation
 
@@ -198,11 +198,11 @@ The UI is served at `/`. It is plain JavaScript with no build step, and Leaflet 
 
 - **Sites**: add by clicking on the map, move by drag-and-drop. Each site has a name, height, power, colour and optional antenna, whose beam is drawn on the map. The antenna is picked from a list (dipole, verticals, HB9CV, 3 to 15-element Yagis, log-periodic, patch, sector panels, dish) or customised. The models use typical free-space beamwidths, not manufacturer data; dipole, HB9CV, Yagi and log-periodic shapes follow the chosen polarization. The UI sends EIRP = power + antenna gain (typical value, editable; 0 dBi without an antenna), so cable losses must be deducted from the power. With the API, `eirp_dbm` must already include the gain. Sites are saved in the browser, with JSON import/export.
 - **Link**: a transmitter to a point on the map or to another site; shortcut: <kbd>Shift</kbd> + click. Results show received power, field strength, losses, path geometry, ITM mode and warnings. A **terrain profile** shows the curved earth (k = 4/3), the line of sight, the first Fresnel zone, and obstacles that intrude into 60% of F1. Hovering over the profile moves a cursor along the path on the map.
-- **Coverage**: native grid or ×2/×4 preview, exact, quasi-exact or fast ITM, with a cost estimate before you run it. Layers can be stacked. Each layer has its own opacity and colour range (changed without recalculating, since colouring happens in the browser), and exports to GeoTIFF or PNG.
+- **Coverage**: native grid or ×2/×4 preview, fast (default), quasi-exact or exact ITM, with a cost estimate before you run it. Layers can be stacked. Each layer has its own opacity and colour range (changed without recalculating, since colouring happens in the browser), and exports to GeoTIFF or PNG.
 - **Radio**: band presets (PMR446, LoRa, marine VHF, GSM, Wi-Fi…), ground types, climate and advanced ITM parameters.
 - The status bar shows the cursor position, DEM elevation and the value of the coverage layer under the cursor.
 
-The UI fetches coverage in the `f32` format and reprojects it row by row to Web Mercator in the browser, so it lines up exactly under Leaflet. The PNG export button writes a separate EPSG:4326 image (rows linear in latitude) plus a `.pgw` world file; GeoTIFF files are also EPSG:4326.
+The UI fetches coverage in the `i16` format and reprojects it row by row to Web Mercator in the browser, so it lines up exactly under Leaflet. The PNG export button writes a separate EPSG:4326 image (rows linear in latitude) plus a `.pgw` world file; GeoTIFF files are also EPSG:4326.
 
 ## Publishing
 

@@ -21,7 +21,7 @@ exact.
 | Horizons simplifiés dans le calcul des ancres de Δh | `fast` ≥ 2 | environ −7 % |
 | Ancres de Δh partagées entre radiales voisines (une sur 8 dès N = 20) | `fast` ≥ 5 | −15 % pour `fast 50` |
 
-Les trois dernières lignes rendent un pas court presque gratuit, d'où le nouveau défaut
+Les trois dernières lignes de ce tableau rendent un pas court presque gratuit, d'où le nouveau défaut
 `fast: true` = 20 au lieu de 50. Cartes de 100 km sur 4 cœurs E :
 
 | | Temps | Écart moyen | ≤ 3 dB | > 6 dB |
@@ -33,6 +33,21 @@ Les trois dernières lignes rendent un pas court presque gratuit, d'où le nouve
 
 Restent quelques pixels isolés très faux (22 dB sur la carte des Alpes, jusqu'à 50 dB avec
 sursol à 868 MHz), sans cause unique identifiée : voir [FAST_MODE.md](FAST_MODE.md).
+
+### Ensuite
+
+Mesuré sur 4 cœurs virtuels d'un Xeon, avec `fast 20`. Carte par carte : voir
+[FAST_MODE.md](FAST_MODE.md#current-version).
+
+| Piste | Effet |
+|---|---|
+| Analyse du relief simplifiée (`walk.rs`), divisions et racines faites par paquets, paquets séparés selon que la vue est dégagée ou non, troposcatter et variabilité évités quand ils ne changent rien | −27 à −34 % sur le calcul ; part des pixels à 3 dB près inchangée à 0,011 point près |
+| mimalloc au lieu de l'allocateur de musl (image Docker) | l'image rejoint les temps de glibc, alors qu'elle était environ 30 % plus lente |
+| Plus de gzip sur les cartes brutes | −1,1 s par carte de 100 km pour un navigateur |
+| Format `i16` pour l'interface | moitié moins d'octets que `f32` |
+| PNG à palette (8 bits par pixel) au lieu de RGBA, conversions en parallèle | fichier près de 4 fois plus petit |
+
+L'interface propose maintenant le mode rapide par défaut. L'API reste en mode exact par défaut.
 
 ## Moins de points calculés : coûteux en fidélité
 
@@ -52,12 +67,10 @@ acceptables dans les Alpes, ne le sont pas en plaine.
 ## À faire (non testé)
 
 - **Δh en `fast 1` et en mode exact** : environ 0,9 µs par appel, soit à peu près 60 % du temps
-  de `fast 1`. Vectoriser le rééchantillonnage et la sélection des quantiles.
+  de `fast 1`, et encore 11 % de `fast 20`. Vectoriser le rééchantillonnage et la sélection des
+  quantiles. C'est la plus grosse piste restante.
 - **`fast 1` par défaut** : ×1,6 à ×1,7 par rapport au mode exact, pour 0,008 dB d'écart au plus
   sur les cartes testées. `fast: 0` resterait la référence.
-- **Analyse du relief en `fast` ≥ 2** (`profile_at`) : vectoriser la fin de `QuickPfl`
-  (hauteurs effectives, horizons terre lisse) dans `batch.rs`. Sur un cœur E, hors Δh, elle
-  coûte environ 90 ns par point, autant que le calcul de perte.
 - **Mesurer sur un vrai N100, dans l'image Docker** : mémoire, cache et bibliothèque C (musl)
   diffèrent.
 
@@ -71,3 +84,5 @@ acceptables dans les Alpes, ne le sont pas en plaine.
 | Un pas sur 2 interpolé | −12 % de temps, 92,6 % des pixels à 3 dB près dans les Alpes, 87 % en Beauce (simulation) |
 | N'interpoler que là où les pixels voisins sont d'accord (à 3 dB près) | simulation : il reste 61 à 86 % des pixels à calculer, avant le surcoût des passes |
 | Tolérance de courbure de 10 % | 1 % de mieux que 2 % |
+| Ancres de Δh partagées sur 12 ou 16 radiales au lieu de 8 | −4 à −7 % de temps ; en plaine à 868 MHz avec sursol, ≤ 3 dB tombe de 98,5 % à 97,3 et 96,2 % |
+| Δh calculé sur moins de points (quantiles sur 16 ou 10 au plus) | −9 % au mieux ; même carte, ≤ 3 dB tombe à 97,9 et 95,4 % |

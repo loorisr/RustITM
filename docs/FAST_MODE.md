@@ -10,7 +10,8 @@ option. It only affects coverage maps; `/v1/p2p` always runs the exact reference
 | `N` ≥ 2 | fast | as above, and Δh recomputed every N steps, interpolated in between; from `N` = 5, also shared between neighbouring radials |
 | `true` | fast | `N = 20` (Signal-Server's default is 50) |
 
-The code is in `crates/itm/src/fast.rs` (`itm::FastRadial`).
+The code is in `crates/itm/src/fast.rs` (`itm::FastRadial`), `walk.rs` (terrain analysis for
+`N` ≥ 2) and `batch.rs` (loss).
 
 ## What changes
 
@@ -24,17 +25,21 @@ distance to the next:
    earth radius. The hull is built incrementally along the radial (amortised O(1) per point),
    and each query climbs along it from the previous horizon, which rarely moves far. `a`
    depends on the mean height of each sub-profile, so the hull is built for a reference `a`
-   and rebuilt when the curvature drifts by more than 0.1 % (`N = 1`) or 2 % (`N` ≥ 2). The
-   climb itself uses the sub-profile's own `a` and the reference formula. For `N` ≥ 2, `a` and
-   Ns are only recomputed when the mean height moves by 20 m.
+   and rebuilt when the curvature drifts by more than 0.1 %. The climb itself uses the
+   sub-profile's own `a` and the reference formula.
+
+   For `N` ≥ 2 (`walk.rs`) this is simpler still. The transmitter's horizon is a running
+   maximum of the slope. The receiver's horizon point is read off the end of a hull that may
+   be 2 % off in curvature, then its angle is computed with the true one. `a` and Ns are only
+   recomputed when the mean height moves by 20 m.
 2. **Horizon distances to the bit** (`N = 1`)**.** The reference accumulates distances in floating point
    (`d_tx += xi`, `d_rx -= xi`), and the bounds of the linear fits that follow fall exactly on
    multiples of the step. A distance that is off by 1 ulp can move a fit bound by one point
    and change the loss by 0.5 dB. The TX distances come from a per-radial table. The RX
    distance replays the recurrence `x -= xi` in O(number of binades): within a binade the
-   recurrence is an exact arithmetic progression. For `N` ≥ 2 the RX distance is simply
-   `(k − i)·xi`: replaying the recurrence took 30 % of the time, for a precision lost in the
-   Δh interpolation.
+   recurrence is an exact arithmetic progression. For `N` ≥ 2 distances and fit bounds are
+   plain step counts: a bound can be one point off from the reference, a precision already
+   lost in the Δh interpolation.
 3. **Prefix sums** for the mean path height and the linear fits: O(1) instead of O(n).
 4. **Δh every N steps** (N ≥ 2): Δh is exact on the first N steps of each radial, then
    computed only at the anchors `N, 2N, 3N…` and interpolated linearly in between. The last
@@ -49,10 +54,14 @@ distance to the next:
 
 5. **Longley-Rice and variability in batches** (`crates/itm/src/batch.rs`): the same
    formulas in branch-free `f32`, on up to 64 points at a time, which the compiler vectorises
-   (8 points at once with AVX2). AVX2 is detected at run time; other x86-64 CPUs run the same
-   code without it and get the same result to the bit, only slower. Against the `f64`
-   reference, on 2.1 M points with random parameters (20 MHz–20 GHz, all climates and
-   variability modes), the largest difference is 0.003 dB. The exact mode and
+   (8 points at once with AVX2). For `N` ≥ 2 the divisions, roots and exponentials of the
+   terrain analysis are done here too, and points with and without a blocked line of sight go
+   to separate batches, so that each formula only runs where it is needed. Troposcatter is
+   skipped when a lower bound already shows that diffraction wins, and the variability curves
+   when all three quantiles are 50 % (they are zero). AVX2 is detected at run time; other
+   x86-64 CPUs run the same code without it and get the same result to the bit, only slower.
+   Against the `f64` reference, on 2.2 M points with random parameters (20 MHz–20 GHz, all
+   climates and variability modes), the largest difference is 0.004 dB. The exact mode and
    `/v1/p2p` keep the `f64` reference code.
 6. **Approximate geometry** (N ≥ 2, `geo.rs` and `coverage.rs`): positions along a radial are
    exact every 16 points and interpolated in between (less than 1 m off). Each of these
@@ -60,6 +69,53 @@ distance to the next:
    radial and step of each pixel come from vectorised approximations (1e-6 rad).
 
 ## Measurements
+
+### Current version
+
+Same map as in the next section. Measured on 4 virtual cores of a server Xeon: **keep the
+ratios, not the milliseconds**. The mode has not been timed on a real N100 since these changes.
+
+| Mode | 4 threads | Speed-up | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Exact | 7.53 s | 1.0× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
+| `fast 1` | 4.18 s | 1.8× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0.001 % |
+| `fast 5` | 0.79 s | 9.6× | 0.074 dB | 99.644 % | 99.970 % | 0.0098 % | 26.1 dB | 0.106 % |
+| `fast 10` | 0.41 s | 18.5× | 0.092 dB | 99.536 % | 99.968 % | 0.0099 % | 26.1 dB | 0.120 % |
+| **`fast 20`** | 0.31 s | **24.6×** | 0.121 dB | 99.190 % | **99.944 %** | 0.0116 % | 26.1 dB | 0.154 % |
+| `fast 50` | 0.29 s | 26.1× | 0.173 dB | 97.807 % | 99.700 % | 0.0373 % | 26.2 dB | 0.239 % |
+| `fast 100` | 0.29 s | 25.8× | 0.247 dB | 95.646 % | 99.303 % | 0.1393 % | 24.3 dB | 0.365 % |
+
+`fast 20` against the previous version, on the same machine (median, computation only):
+
+| Map | Time before | Time now | Mean error | ≤3 dB | >6 dB |
+|---|---:|---:|---:|---:|---:|
+| Alps, 145 MHz, 100 km | 473 ms | 312 ms | 0.114 → 0.121 dB | 99.955 → 99.944 % | 0.0056 → 0.0116 % |
+| Beauce (flat), 145 MHz, 100 km | 446 ms | 297 ms | 0.150 → 0.151 dB | 99.951 → 99.949 % | 0.0049 → 0.0052 % |
+| Toulouse, 145 MHz, 100 km | 434 ms | 292 ms | 0.150 → 0.152 dB | 99.964 → 99.958 % | 0.0029 → 0.0045 % |
+| Alps, bilinear, 60 km | 326 ms | 239 ms | 0.117 → 0.127 dB | 99.923 → 99.921 % | 0.0059 → 0.0061 % |
+| Alps, 868 MHz, 15 m clutter, 60 km | 188 ms | 134 ms | 0.070 dB | 99.930 → 99.929 % | 0.0388 → 0.0396 % |
+| Beauce, 868 MHz, 15 m clutter, 60 km | 194 ms | 132 ms | 0.603 dB | 98.502 % | 0.0675 % |
+| Alps, 2.4 GHz, 40 km | 85 ms | 60 ms | 0.076 → 0.080 dB | 99.911 → 99.910 % | 0.0329 → 0.0332 % |
+
+The weak spot is flat country at 868 MHz with clutter: only 79 % of pixels are within 1 dB there,
+before and after. It comes from interpolating Δh, not from the terrain analysis.
+
+The whole HTTP request, with the statically linked binary of the Docker image (Alps, 100 km):
+
+| Format, `accept-encoding: gzip` | Before | Now | Size before | Size now |
+|---|---:|---:|---:|---:|
+| `f32` | 1.80 s | 0.35 s | 15.9 MB | 26.6 MB |
+| `i16` (used by the web UI) | – | 0.34 s | – | 13.3 MB |
+| `png` | 0.72 s | 0.32 s | 3.2 MB | 0.85 MB |
+| `geotiff` | 0.73 s | 0.36 s | 13.9 MB | 13.9 MB |
+
+Raw maps used to be gzipped for browsers, on one thread: 1.1 s, more than the computation. They
+no longer are. The rest of the gain in the Docker image comes from the memory allocator: musl's
+takes a global lock, so the image now uses mimalloc.
+
+### Previous version
+
+These figures predate `walk.rs` and the split batches.
 
 Copernicus GLO-90, transmitter at 45.5° N 6.0° E (French Alps), 30 m mast, receiver 2 m,
 145 MHz, radius 100 km, `interp: nearest`: 3081 × 2161 px, 7200 radials, 4.47 M ITM calls.

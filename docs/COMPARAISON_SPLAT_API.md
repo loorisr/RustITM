@@ -34,7 +34,7 @@ interpolation bilinéaire dans itm-api). Aucune des deux lectures n'est plus jus
 | Architecture | Serveur Go qui lance le binaire Signal-Server (C++, GDAL), interface Vue | Un seul binaire Rust statique, sans GDAL, interface intégrée |
 | API | Compatible Meshtastic Site Planner : `/predict` → `/status` → `/result`, en asynchrone | `/v1/coverage`, `/v1/p2p`, `/v1/elevation`, en synchrone |
 | Point à point | Non | Oui : affaiblissement, profil de terrain, zone de Fresnel |
-| Sortie des cartes | GeoTIFF RGBA colorisé (une image, pas de valeurs) | PNG, GeoTIFF, JSON ou float32 brut (les vraies valeurs en dB) |
+| Sortie des cartes | GeoTIFF RGBA colorisé (une image, pas de valeurs) | PNG, GeoTIFF, JSON, float32 ou int16 brut (les vraies valeurs en dB) |
 | Modèles | 13 (ITM, ITWOM, Hata, COST…) | NTIA ITM v1.3 seulement, en `double` |
 | Antenne directive | Oui, fichiers `.az`/`.el` | Oui, paramétrique (`tx_antenna`), sans fichiers |
 | Hauteur de sursol (clutter) | Oui | Oui (`clutter_height_m`, uniforme) |
@@ -66,6 +66,9 @@ sur les deux services en ligne, sur le même Intel N100 (4 cœurs) : même carte
 | itm-api, `f32` | 2,09 s |
 | itm-api, `png` | 2,14 s |
 | splat-API, GeoTIFF colorisé | 3,15 s |
+
+itm-api est nettement plus rapide depuis cette mesure, qui n'a pas été refaite sur le N100 :
+voir [FAST_MODE.md](FAST_MODE.md#current-version).
 
 ## Lequel choisir
 
