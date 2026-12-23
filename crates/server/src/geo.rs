@@ -142,14 +142,23 @@ pub fn radial_profile_approx(
     trig: &[(f64, f64)],
 ) -> Vec<f64> {
     let mut last = None;
-    let mut out = Vec::with_capacity(trig.len());
-    approx_positions(a, brg, trig, |p| {
-        out.push(tiles.elevation_near(p.lat, p.lon, &mut last))
+    let mut out = vec![0.0; trig.len()];
+    let mut rest = &mut out[..];
+    approx_positions(a, brg, trig, |p, step, n| {
+        let (line, tail) = std::mem::take(&mut rest).split_at_mut(n);
+        tiles.elevation_line((p.lat, p.lon), step, line, &mut last);
+        rest = tail;
     });
     out
 }
 
-fn approx_positions(a: LatLon, brg: f64, trig: &[(f64, f64)], mut f: impl FnMut(LatLon)) {
+/// Découpe la radiale en segments : `f(premier point, pas (Δlat, Δlon), nombre de points)`.
+fn approx_positions(
+    a: LatLon,
+    brg: f64,
+    trig: &[(f64, f64)],
+    mut f: impl FnMut(LatLon, (f64, f64), usize),
+) {
     const BLOCK: usize = 16;
     let Some(&first) = trig.first() else { return };
     let ray = Ray::new(a, brg);
@@ -160,15 +169,10 @@ fn approx_positions(a: LatLon, brg: f64, trig: &[(f64, f64)], mut f: impl FnMut(
         let dlat = (p1.lat - p0.lat) / n;
         // Différence ramenée dans [-180, 180) : la radiale peut franchir l'antiméridien.
         let dlon = normalize_lon(p1.lon - p0.lon) / n;
-        for q in 0..block.len() {
-            f(LatLon {
-                lat: p0.lat + q as f64 * dlat,
-                lon: p0.lon + q as f64 * dlon,
-            });
-        }
+        f(p0, (dlat, dlon), block.len());
         p0 = p1;
     }
-    f(p0);
+    f(p0, (0.0, 0.0), 1);
 }
 
 /// Profil entre deux points avec un pas proche de `target_step` (m).
@@ -215,10 +219,16 @@ mod tests {
                 for deg in [0.0_f64, 33.0, 90.0, 200.0, 271.0] {
                     let brg = deg.to_radians();
                     let mut i = 0;
-                    approx_positions(a, brg, &step_trig(step, n), |p| {
-                        let e = distance(p, destination(a, brg, step * i as f64));
-                        assert!(e < 1.0, "{a:?} {deg}° point {i}/{n} : {e} m");
-                        i += 1;
+                    approx_positions(a, brg, &step_trig(step, n), |p0, (dlat, dlon), len| {
+                        for q in 0..len {
+                            let p = LatLon {
+                                lat: p0.lat + q as f64 * dlat,
+                                lon: p0.lon + q as f64 * dlon,
+                            };
+                            let e = distance(p, destination(a, brg, step * i as f64));
+                            assert!(e < 1.0, "{a:?} {deg}° point {i}/{n} : {e} m");
+                            i += 1;
+                        }
                     });
                     assert_eq!(i, n + 1);
                 }

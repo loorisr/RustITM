@@ -256,3 +256,43 @@ fn forbidden_is_not_memorised_as_sea() {
         "un 403 de proxy ne doit pas créer de marqueur .missing"
     );
 }
+
+/// Lecture par segments : mêmes altitudes que point par point, y compris entre deux tuiles, au
+/// bord d'une tuile absente et sur des pixels aberrants.
+#[test]
+fn elevation_line_matches_elevation() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (la, lo) in [(44, 5), (45, 5), (45, 6)] {
+        write_tile(tmp.path(), la, lo, 1200);
+    }
+    write_tile_uniform(tmp.path(), 43, 5, 1200, f32::NAN);
+    let cache = tempfile::tempdir().unwrap();
+    let dem = Dem::new(cfg(Some(tmp.path().into()), cache.path(), false, "")).unwrap();
+    let ts = dem.tile_set(43.1, 5.1, 45.9, 6.9, 16).unwrap();
+    let px = 1.0 / 1200.0;
+    for (lat, lon) in [
+        (45.2, 5.75),
+        (45.0 + 3.0 * px, 5.5),
+        (45.0, 6.0),
+        (44.5, 6.0 - 3.0 * px),
+        (44.0 + 3.0 * px, 5.5),
+        (43.5, 5.5),
+    ] {
+        for (dy, dx) in [
+            (0.7, 0.3),
+            (-0.7, 0.7),
+            (-1.0, 0.0),
+            (0.0, 1.0),
+            (0.4, -0.9),
+        ] {
+            let (dlat, dlon) = (dy * px, dx * px);
+            let mut line = [f64::NAN; 16];
+            ts.elevation_line((lat, lon), (dlat, dlon), &mut line, &mut None);
+            for (q, z) in line.iter().enumerate() {
+                let q = q as f64;
+                let want = ts.elevation(lat + q * dlat, lon + q * dlon);
+                assert!((z - want).abs() < 1e-3, "({lat},{lon}) {q} : {z} vs {want}");
+            }
+        }
+    }
+}

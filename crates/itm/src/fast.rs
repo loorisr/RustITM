@@ -10,7 +10,8 @@
 //!   distance d'horizon sont ensuite recalculés avec le `a` exact du sous-profil ;
 //! - **Δh recalculé tous les N points** (« ancres » k = N, 2N, 3N…) et interpolé linéairement
 //!   entre deux ancres ; exact sur les N premiers points de la radiale. `N = 1` : Δh exact à
-//!   chaque point, seul le reste est accéléré (mode quasi exact) ;
+//!   chaque point, seul le reste est accéléré (mode quasi exact). Les ancres peuvent venir de
+//!   radiales voisines ([`FastRadial::anchors`], [`FastRadial::set_anchors`]) ;
 //! - **sommes préfixées** pour la hauteur moyenne du trajet et les régressions linéaires
 //!   (O(1) au lieu de O(n)).
 //!
@@ -18,18 +19,14 @@
 //! sa version vectorisée en `f32` (`batch.rs`) avec [`FastRadial::losses`].
 
 use crate::batch::{self, Batch, BATCH};
-use crate::core::{
-    compute_delta_h_hinted, fdim, find_horizons, quick_pfl_finish, DeltaHHint, QuickPflOut,
-};
+use crate::core::{compute_delta_h_hinted, fdim, quick_pfl_finish, DeltaHHint, QuickPflOut};
 use crate::Warnings;
 use crate::{
     finish, raise_clutter, refractivity, validate, ItmError, LinkConsts, P2pParams, P2pResult,
 };
 
-/// Pas des ancres de Δh par défaut, comme Signal-Server (`-fast` = `-fast 50`). Sur une carte
-/// de 100 km dans les Alpes : 11× plus rapide que le mode exact sur un thread, 99,71 % des
-/// pixels à 3 dB près. Voir `docs/FAST_MODE.md`.
-pub const FAST_DEFAULT_STRIDE: u32 = 50;
+/// Pas des ancres de Δh par défaut. Voir les mesures dans `docs/FAST_MODE.md`.
+pub const FAST_DEFAULT_STRIDE: u32 = 20;
 
 /// Écart relatif de courbure (`1/2a`) au-delà duquel l'enveloppe convexe est reconstruite.
 /// Plus large en mode approché (Δh interpolé), où l'effet est négligeable devant celui de Δh.
@@ -38,6 +35,8 @@ const QC_REBUILD_TOL_APPROX: f64 = 2e-2;
 
 /// En mode approché, écart de hauteur moyenne (m) au-delà duquel Ns et γe sont recalculés.
 const H_SYS_TOL_M: f64 = 20.0;
+
+const NO_HORIZON: (f64, f64, usize) = (f64::NEG_INFINITY, 0.0, 1);
 
 /// Évaluateur ITM rapide pour une radiale. Les appels à [`FastRadial::loss`] doivent se faire
 /// à `k` croissant (sinon les structures sont reconstruites, ce qui reste correct mais lent).
@@ -70,6 +69,8 @@ pub struct FastRadial<'a> {
     anchors: Vec<f64>,
     /// Dernière réfractivité calculée : (hauteur moyenne, γe, Ns)
     refr: (f64, f64, f64),
+    /// Horizon de l'émetteur à la dernière ancre : (angle, distance, points déjà vus)
+    anchor_hzn: (f64, f64, usize),
 }
 
 impl<'a> FastRadial<'a> {
@@ -125,6 +126,7 @@ impl<'a> FastRadial<'a> {
             anchor_hint: DeltaHHint::default(),
             anchors: vec![f64::NAN; (n - 1) / stride + 2],
             refr: (f64::NAN, 0.0, 0.0),
+            anchor_hzn: NO_HORIZON,
         })
     }
 
@@ -274,7 +276,30 @@ impl<'a> FastRadial<'a> {
         (theta, d_hzn)
     }
 
-    /// Δh exact du sous-profil `[0..=m]` (ancre), horizons calculés par la méthode de référence.
+    /// Δh à toutes les ancres de la radiale, pour [`Self::set_anchors`].
+    pub fn anchors(mut self) -> Vec<f64> {
+        let last = self.z.len() - 1;
+        // Radiale plus courte que le pas : Δh y est exact partout, aucune ancre ne sert.
+        if last > self.stride {
+            for i in 1..=last.div_ceil(self.stride) {
+                self.anchor((i * self.stride).min(last));
+            }
+        }
+        self.anchors
+    }
+
+    /// Ancres reprises de deux radiales voisines de même longueur et de même pas, `w` ∈ [0, 1]
+    /// étant la position entre `a` et `b`. Δh varie bien moins d'une radiale à la suivante
+    /// qu'entre deux ancres. Une ancre absente ou NaN est calculée sur la radiale même.
+    pub fn set_anchors(&mut self, a: &[f64], b: &[f64], w: f64) {
+        for (v, (a, b)) in self.anchors.iter_mut().zip(a.iter().zip(b)) {
+            *v = a + (b - a) * w;
+        }
+    }
+
+    /// Δh du sous-profil `[0..=m]` (ancre). Les horizons n'y servent qu'à écarter les abords des
+    /// antennes : au plus 15 hauteurs d'antenne ou 10 % de la distance d'horizon. Celui de
+    /// l'émetteur est suivi d'une ancre à l'autre ; côté récepteur, 10 % de la distance totale.
     fn anchor(&mut self, m: usize) -> f64 {
         let slot = m / self.stride + usize::from(!m.is_multiple_of(self.stride));
         if let Some(v) = self.anchors.get(slot).filter(|v| !v.is_nan()) {
@@ -284,10 +309,27 @@ impl<'a> FastRadial<'a> {
         let z = &self.z[..=m];
         let h = [self.p.h_tx_m, self.p.h_rx_m];
         let (gamma_e, _) = refractivity(self.p.n0, self.h_sys(m));
-        let (_, d_hzn) = find_horizons(z, self.xi, 1.0 / gamma_e, h);
         let d = m as f64 * self.xi;
-        let d_start = (15.0 * h[0]).min(0.1 * d_hzn[0]);
-        let d_end = d - (15.0 * h[1]).min(0.1 * d_hzn[1]);
+        let z_tx = z[0] + h[0];
+        let qc = 0.5 * gamma_e;
+        let (mut theta, mut d_tx, seen) = if m >= self.anchor_hzn.2 {
+            self.anchor_hzn
+        } else {
+            NO_HORIZON
+        };
+        for i in seen..m {
+            let di = self.d_tx[i];
+            let rise = z[i] - z_tx - di * di * qc;
+            if rise > theta * di {
+                (theta, d_tx) = (rise / di, di);
+            }
+        }
+        self.anchor_hzn = (theta, d_tx, m);
+        if (z[m] + h[1] - z_tx) / d - d * qc >= theta {
+            d_tx = d;
+        }
+        let d_start = (15.0 * h[0]).min(0.1 * d_tx);
+        let d_end = d - (15.0 * h[1]).min(0.1 * d);
         let v = compute_delta_h_hinted(z, self.xi, d_start, d_end, Some(&mut self.anchor_hint));
         self.z[m] = raised;
         if let Some(s) = self.anchors.get_mut(slot) {
@@ -465,6 +507,7 @@ fn climb<F: Fn(usize) -> f64>(hull: &[u32], mut m: usize, f: F) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::find_horizons;
     use crate::{p2p, P2pParams};
 
     fn rng(state: &mut u64) -> f64 {
@@ -633,6 +676,33 @@ mod tests {
                 seen += 1;
             });
             assert_eq!(seen, z.len() - 2);
+        }
+    }
+
+    /// Reprendre ses propres ancres ne change rien ; des ancres absentes sont recalculées.
+    #[test]
+    fn set_anchors_keeps_own_values() {
+        let xi = 92.66;
+        for z in profiles() {
+            let new = || FastRadial::new(&params(), &z, xi, 20, 15.0).unwrap();
+            let run = |mut fr: FastRadial| {
+                let mut v = Vec::new();
+                fr.losses(2..z.len(), |_, loss, _| v.push(loss));
+                v
+            };
+            let own = new().anchors();
+            let used = (z.len() - 1).div_ceil(20);
+            assert!(own[1..=used].iter().all(|v| v.is_finite()));
+            let mut shared = new();
+            shared.set_anchors(&own, &own, 0.3);
+            let mut missing = new();
+            missing.set_anchors(&[], &own, 0.3);
+            let want = run(new());
+            for got in [run(shared), run(missing)] {
+                for (a, b) in got.iter().zip(&want) {
+                    assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+                }
+            }
         }
     }
 

@@ -59,7 +59,7 @@ fn fast_mode_close_to_exact() {
     with_tiles(|ts| {
         for interp in [Interp::Nearest, Interp::Bilinear] {
             let (exact, _) = compute(ts, &spec(interp));
-            for (n, min_1db, min_3db) in [(1, 0.9999, 1.0), (50, 0.95, 0.999)] {
+            for (n, min_1db, min_3db) in [(1, 0.9999, 1.0), (20, 0.95, 0.999), (50, 0.95, 0.999)] {
                 let (fast, stats) = compute(ts, &spec_fast(interp, n));
                 assert_eq!(stats.fast, n);
                 assert_eq!(stats.itm_errors, 0);

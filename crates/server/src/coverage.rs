@@ -35,7 +35,8 @@ pub struct CoverageSpec {
     pub max_radials: usize,
     pub interp: Interp,
     /// Mode ITM rapide, approché (comme `-fast N` de Signal-Server) : 0 = exact (défaut) ;
-    /// N ≥ 1 = horizons accélérés et Δh recalculé tous les N pas, interpolé entre deux.
+    /// N ≥ 1 = horizons accélérés et Δh recalculé tous les N pas, interpolé entre deux et, pour
+    /// N ≥ 5, partagé entre radiales voisines ([`SharedDeltaH`]).
     pub fast: u32,
 }
 
@@ -53,11 +54,21 @@ enum RadialItm<'a> {
 }
 
 impl<'a> RadialItm<'a> {
-    fn new(spec: &'a CoverageSpec, ground: &'a [f64], step: f64) -> Self {
+    /// `shared` : ancres de Δh communes à la carte, et indice de cette radiale.
+    fn new(
+        spec: &'a CoverageSpec,
+        ground: &'a [f64],
+        step: f64,
+        shared: Option<(&SharedDeltaH, usize)>,
+    ) -> Self {
         if spec.fast > 0 {
-            if let Ok(f) =
+            if let Ok(mut f) =
                 itm::FastRadial::new(&spec.params, ground, step, spec.fast, spec.clutter_m)
             {
+                if let Some((s, j)) = shared {
+                    let (a, b, w) = s.around(j);
+                    f.set_anchors(a, b, w);
+                }
                 return RadialItm::Fast(Box::new(f));
             }
         }
@@ -107,6 +118,58 @@ impl<'a> RadialItm<'a> {
             RadialItm::Fast(f) => f.losses(ks, |k, loss, theta| store(k, loss.into(), theta)),
         }
         (calls, errors)
+    }
+}
+
+/// Δh aux ancres, calculé sur une radiale sur `every` et interpolé en azimut pour les autres.
+struct SharedDeltaH {
+    every: usize,
+    n_rad: usize,
+    anchors: Vec<Vec<f64>>,
+}
+
+impl SharedDeltaH {
+    /// `None` quand le partage ne sert à rien. Le nombre de radiales sautées suit le pas N : la
+    /// précision en azimut reste cohérente avec celle le long de la radiale.
+    fn new(
+        tiles: &TileSet,
+        spec: &CoverageSpec,
+        g: &GridGeom,
+        trig: &[(f64, f64)],
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        let every = (spec.fast as usize * 2 / 5).min(8);
+        if every < 2 || trig.len() <= spec.fast as usize + 1 {
+            return None;
+        }
+        let anchors = (0..g.n_radials.div_ceil(every))
+            .into_par_iter()
+            .map(|i| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let brg = TAU * (i * every) as f64 / g.n_radials as f64;
+                let elev = profile(tiles, spec, brg, trig);
+                itm::FastRadial::new(&spec.params, &elev, g.step_m, spec.fast, spec.clutter_m)
+                    .map_or(Vec::new(), |f| f.anchors())
+            })
+            .collect();
+        Some(Self {
+            every,
+            n_rad: g.n_radials,
+            anchors,
+        })
+    }
+
+    /// Radiales calculées de part et d'autre de `j`, et position de `j` entre les deux.
+    fn around(&self, j: usize) -> (&[f64], &[f64], f64) {
+        let i = j / self.every;
+        let start = i * self.every;
+        // Le dernier intervalle, qui revient à la radiale 0, peut être plus court.
+        let len = self.every.min(self.n_rad - start);
+        let next = (i + 1) % self.anchors.len();
+        let w = (j - start) as f64 / len as f64;
+        (&self.anchors[i], &self.anchors[next], w)
     }
 }
 
@@ -465,6 +528,7 @@ fn compute_nearest(
 
     // 3) ITM uniquement aux points utilisés ; profil extrait jusqu'au dernier d'entre eux.
     let trig = step_trig(step, n_steps);
+    let shared = SharedDeltaH::new(tiles, spec, g, &trig, cancel);
     let radials: Vec<(Vec<f32>, u64, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
@@ -476,9 +540,12 @@ fn compute_nearest(
                 return (Vec::new(), 0, 0);
             };
             let brg = TAU * j as f64 / n_rad as f64;
-            let elev = profile(tiles, spec, brg, &trig[..=k_max]);
+            // Les ancres partagées valent pour la radiale entière.
+            let end = if shared.is_some() { n_steps } else { k_max };
+            let elev = profile(tiles, spec, brg, &trig[..=end]);
             let mut out = vec![f32::NAN; k_max + 1];
-            let (calls, errors) = RadialItm::new(spec, &elev, step).losses(
+            let mut radial = RadialItm::new(spec, &elev, step, shared.as_ref().map(|s| (s, j)));
+            let (calls, errors) = radial.losses(
                 (2..=k_max).filter(|&k| need[k]),
                 spec.antenna.as_ref(),
                 brg,
@@ -518,6 +585,7 @@ fn compute_bilinear(
 
     // 1) Calcul polaire : une radiale par tâche rayon.
     let trig = step_trig(step, n_steps);
+    let shared = SharedDeltaH::new(tiles, spec, g, &trig, cancel);
     let radials: Vec<(Vec<f32>, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
@@ -527,12 +595,8 @@ fn compute_bilinear(
             let brg = TAU * j as f64 / n_rad as f64;
             let elev = profile(tiles, spec, brg, &trig);
             let mut out = vec![f32::NAN; n_steps + 1];
-            let (_, errors) = RadialItm::new(spec, &elev, step).losses(
-                2..=n_steps,
-                spec.antenna.as_ref(),
-                brg,
-                &mut out,
-            );
+            let mut radial = RadialItm::new(spec, &elev, step, shared.as_ref().map(|s| (s, j)));
+            let (_, errors) = radial.losses(2..=n_steps, spec.antenna.as_ref(), brg, &mut out);
             // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
             out[0] = out[2];
             out[1] = out[2];

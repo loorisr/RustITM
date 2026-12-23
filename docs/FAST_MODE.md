@@ -7,8 +7,8 @@ option. It only affects coverage maps; `/v1/p2p` always runs the exact reference
 |---|---|---|
 | absent, `false`, `0` | exact (default) | NTIA ITM v1.3 reference at every point |
 | `1` | quasi-exact | fast horizons and prefix sums; Δh still computed at every point |
-| `N` ≥ 2 | fast | as above, and Δh recomputed every N steps, interpolated in between |
-| `true` | fast | `N = 50` (same default as Signal-Server) |
+| `N` ≥ 2 | fast | as above, and Δh recomputed every N steps, interpolated in between; from `N` = 5, also shared between neighbouring radials |
+| `true` | fast | `N = 20` (Signal-Server's default is 50) |
 
 The code is in `crates/itm/src/fast.rs` (`itm::FastRadial`).
 
@@ -37,9 +37,15 @@ distance to the next:
    Δh interpolation.
 3. **Prefix sums** for the mean path height and the linear fits: O(1) instead of O(n).
 4. **Δh every N steps** (N ≥ 2): Δh is exact on the first N steps of each radial, then
-   computed only at the anchors `N, 2N, 3N…` (with the reference horizons of the anchor
-   sub-profile) and interpolated linearly in between. The last anchor is the end of the
-   radial.
+   computed only at the anchors `N, 2N, 3N…` and interpolated linearly in between. The last
+   anchor is the end of the radial. At an anchor, the horizons only serve to leave out the
+   surroundings of the antennas (at most 15 antenna heights or 10 % of the horizon distance):
+   the transmitter's is tracked from one anchor to the next, and the receiver's is replaced by
+   the path length.
+
+   **Anchors shared between radials** (N ≥ 5): Δh changes much less from one radial to the next
+   than between two anchors. A first pass computes the anchors on one radial out of `2N/5`
+   (at most 8), and the others interpolate them in azimuth.
 
 5. **Longley-Rice and variability in batches** (`crates/itm/src/batch.rs`): the same
    formulas in branch-free `f32`, on up to 64 points at a time, which the compiler vectorises
@@ -49,8 +55,9 @@ distance to the next:
    variability modes), the largest difference is 0.003 dB. The exact mode and
    `/v1/p2p` keep the `f64` reference code.
 6. **Approximate geometry** (N ≥ 2, `geo.rs` and `coverage.rs`): positions along a radial are
-   exact every 16 points and interpolated in between (less than 1 m off), and the radial and
-   step of each pixel come from vectorised approximations (1e-6 rad).
+   exact every 16 points and interpolated in between (less than 1 m off). Each of these
+   16-point segments is read from the DEM in one direct loop when it lies inside one tile. The
+   radial and step of each pixel come from vectorised approximations (1e-6 rad).
 
 ## Measurements
 
@@ -61,41 +68,49 @@ already loaded. "Contour": pixels that change side of the −120 dBm threshold a
 
 | Mode | 20 threads | 1 thread | Speed-up (1 thread) | Mean error | ≤1 dB | ≤3 dB | >6 dB | Max | Contour |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Exact | 0.72 s | 11.56 s | 1.00× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
-| `fast 1` | 0.44 s | 6.76 s | 1.71× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
-| `fast 5` | 0.22 s | | | 0.064 dB | 99.706 % | 99.983 % | 0.0036 % | 22.6 dB | 0.080 % |
-| `fast 10` | 0.16 s | 2.02 s | 5.71× | 0.081 dB | 99.599 % | 99.980 % | 0.0036 % | 22.5 dB | 0.093 % |
-| `fast 20` | 0.12 s | 1.41 s | 8.19× | 0.101 dB | 99.255 % | 99.955 % | 0.0055 % | 22.6 dB | 0.117 % |
-| **`fast 50`** | 0.10 s | 1.05 s | **11.05×** | 0.158 dB | 97.875 % | **99.714 %** | 0.0314 % | 22.6 dB | 0.208 % |
-| `fast 100` | 0.09 s | | | 0.235 dB | 95.726 % | 99.318 % | 0.1318 % | 22.6 dB | 0.342 % |
+| Exact | 0.73 s | 11.56 s | 1.0× | 0 | 100 % | 100 % | 0 % | 0 | 0 % |
+| `fast 1` | 0.45 s | 6.76 s | 1.7× | 0.000 dB | 100 % | 100 % | 0 % | 0.0 dB | 0 % |
+| `fast 5` | 0.13 s | | | 0.067 dB | 99.707 % | 99.983 % | 0.0036 % | 22.6 dB | 0.082 % |
+| `fast 10` | 0.09 s | 0.86 s | 13.4× | 0.084 dB | 99.604 % | 99.980 % | 0.0037 % | 22.5 dB | 0.096 % |
+| **`fast 20`** | 0.08 s | 0.71 s | **16.2×** | 0.114 dB | 99.264 % | **99.955 %** | 0.0056 % | 22.5 dB | 0.131 % |
+| `fast 50` | 0.08 s | 0.68 s | 17.0× | 0.167 dB | 97.884 % | 99.715 % | 0.0314 % | 22.7 dB | 0.217 % |
+| `fast 100` | 0.08 s | | | 0.241 dB | 95.714 % | 99.322 % | 0.1309 % | 22.6 dB | 0.345 % |
 
-The largest errors are isolated pixels: they come from the simplified horizon distance, which
-sometimes moves a linear fit bound by one point (before it, `fast 50` peaked at 13.0 dB).
+(One thread, exact and `fast 1`: measured just before the anchors were shared, which does not
+change these two modes.)
 
-On 4 E-cores of the same CPU, `fast 50` takes 0.48 s, against 0.80 s before steps 1, 2 and 6
-were simplified for `N` ≥ 2.
+The largest errors are isolated pixels, and can be worse elsewhere: 50 dB with 15 m of clutter
+at 868 MHz, 35 dB at 2.4 GHz. No single simplification explains them. Making steps 1, 2 and 6
+as precise as in `fast 1` (Δh still interpolated) only brings these two maxima down to 37 and
+32 dB; `fast 1` does not have them.
+
+On 4 E-cores of the same CPU, `fast 20` takes 0.30 s, where the previous default (`fast 50`
+without shared anchors) took 0.42 s. In flat country (48.2° N 1.7° E, same settings): 0.29 s
+instead of 0.43 s, 99.951 % of pixels within 3 dB instead of 99.906 %.
 
 Docker image limited to 4 E-cores (transmitter in Chambéry, `fast 50`, `f32`, HTTP request):
 1.67 s before the batch computation, 0.84 s with it.
 
-The Docker figures predate the simplifications for `N` ≥ 2; the two measurements below also
-predate the batch computation (step 5).
+The Docker figures predate the simplifications for `N` ≥ 2.
 
-`interp: bilinear` on the same map: exact 1.09 s, `fast 1` 0.82 s (identical result),
-`fast 20` 0.43 s (99.97 % within 3 dB), `fast 50` 0.42 s (99.73 %).
+`interp: bilinear` on the same map: exact 1.03 s, `fast 1` 0.62 s, `fast 20` 0.09 s (99.97 %
+within 3 dB), `fast 50` 0.09 s (99.73 %).
 
-Flatter site (45.9° N 4.7° E, 50 km, `nearest`): `fast 20` is 1.96× faster than exact,
+Older measurement, before the batch computation (step 5), on a flatter site (45.9° N 4.7° E,
+50 km, `nearest`): `fast 20` was 1.96× faster than exact,
 with 99.95 % of pixels within 3 dB.
 
 Reading:
 
 - `fast 1` gives the same map as the exact mode here, to within 0.0001 dB (0.0002 dB at most on
   4 other maps, 40 km, 22 MHz to 5.8 GHz; 0.008 dB with `interp: bilinear`): the difference is the `f32` rounding of step 5.
-- The speed-up slows down from N ≈ 20: most of what remains (horizons, batch computation,
-  terrain profiles) does not depend on N.
-- **Default `N = 50`** for `fast: true`, as in Signal-Server. N = 20 is a little more accurate
-  (6× fewer pixels off by more than 6 dB) for about 75–85 % of the speed; ITM's own uncertainty
-  is several dB, so either is reasonable.
+- Beyond N = 20 there is almost nothing left to gain: sharing the anchors between radials makes
+  Δh cheap, and the rest (horizons, batch computation, terrain profiles) does not depend on N.
+- **Default `N = 20`** for `fast: true`. Signal-Server uses 50, but here N = 20 costs about 3 %
+  more time and leaves 6× fewer pixels off by more than 6 dB.
+- For the same N, sharing the anchors raises the mean error slightly (0.101 to 0.114 dB for
+  `fast 20`). It hardly changes the share of pixels within 3 dB. The coarser the grid, the
+  further apart the radials: with `downsample: 4` the mean error goes from 0.23 to 0.28 dB.
 
 Signal-Server also vectorises the loss computation (`lrprop`) over batches of 8 pixels
 (AVX2 + libmvec).
@@ -108,9 +123,9 @@ itm-api (commit `f4b4225`), on the same GLO-90 tiles and the same machine (Intel
 the tiles cover the whole 100 km disc, so no part of it is treated as sea. 145 MHz, 30 m mast,
 receiver 2 m, radius 100 km. Best of 5 runs (Signal-Server) or 3 requests (itm-api).
 
-**These figures predate the batch computation and the simplifications for `N` ≥ 2**; the former
-alone makes itm-api's `fast: 50` about twice
-as fast; they have not been measured again.
+**These figures predate the batch computation, the simplifications for `N` ≥ 2 and the shared
+anchors**, which together make itm-api's `fast: 50` several times faster; they have not been
+measured again.
 
 Signal-Server's `-fast` only works with its own ITM (`-pm 1`). Its NTIA ITM v1.3 (`-pm 13`),
 the model itm-api uses, has no fast mode.
