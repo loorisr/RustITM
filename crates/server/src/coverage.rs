@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::dem::TileSet;
-use crate::geo::{bearing, distance, radial_profile, LatLon, EARTH_R};
+use crate::geo::{radial_profile_with, step_trig, LatLon, EARTH_R};
 use crate::radio::TxAntenna;
 
 pub struct CoverageSpec {
@@ -238,27 +238,66 @@ pub struct CoverageStats {
     pub elapsed_ms: u128,
 }
 
-/// Position polaire fractionnaire (indice de radiale, indice de pas) d'un point, ou `None`
-/// au-delà du rayon.
-fn polar_pos(
-    tx: LatLon,
-    p: LatLon,
+/// Position polaire des pixels de la grille vus de l'émetteur : mêmes formules que
+/// [`crate::geo::distance`] et [`crate::geo::bearing`], sinus et cosinus calculés une fois par
+/// ligne et par colonne.
+struct PolarMap<'a> {
+    g: &'a GridGeom,
     radius_m: f64,
-    step: f64,
     n_steps: usize,
-    n_rad: usize,
-) -> Option<(f64, f64)> {
-    let d = distance(tx, p);
-    if d > radius_m {
-        return None;
+    p1: f64,
+    sin_p1: f64,
+    cos_p1: f64,
+    /// Par colonne : (sin²(Δλ/2), sin Δλ, cos Δλ)
+    cols: Vec<(f64, f64, f64)>,
+}
+
+impl<'a> PolarMap<'a> {
+    fn new(spec: &CoverageSpec, g: &'a GridGeom, n_steps: usize) -> Self {
+        let p1 = spec.tx.lat.to_radians();
+        let (sin_p1, cos_p1) = p1.sin_cos();
+        let cols = (0..g.width)
+            .map(|c| {
+                let lon = g.west + (c as f64 + 0.5) * g.dlon;
+                let dl = (lon - spec.tx.lon).to_radians();
+                ((dl / 2.0).sin().powi(2), dl.sin(), dl.cos())
+            })
+            .collect();
+        Self {
+            g,
+            radius_m: spec.radius_m,
+            n_steps,
+            p1,
+            sin_p1,
+            cos_p1,
+            cols,
+        }
     }
-    let fk = (d / step).min(n_steps as f64);
-    let fj = if d < 1e-6 {
-        0.0
-    } else {
-        bearing(tx, p) / TAU * n_rad as f64
-    };
-    Some((fj, fk))
+
+    /// Pour chaque pixel de la ligne `r` : position fractionnaire (indice de radiale, indice
+    /// de pas), ou `None` au-delà du rayon.
+    fn row(&self, r: usize) -> impl Iterator<Item = Option<(f64, f64)>> + '_ {
+        let g = self.g;
+        let p2 = (g.north - (r as f64 + 0.5) * g.dlat).to_radians();
+        let (sin_p2, cos_p2) = p2.sin_cos();
+        let hav_lat = ((p2 - self.p1) / 2.0).sin().powi(2);
+        self.cols.iter().map(move |&(hav_lon, sin_dl, cos_dl)| {
+            let h = hav_lat + self.cos_p1 * cos_p2 * hav_lon;
+            let d = 2.0 * EARTH_R * h.sqrt().min(1.0).asin();
+            if d > self.radius_m {
+                return None;
+            }
+            let fk = (d / g.step_m).min(self.n_steps as f64);
+            let fj = if d < 1e-6 {
+                0.0
+            } else {
+                let y = sin_dl * cos_p2;
+                let x = self.cos_p1 * sin_p2 - self.sin_p1 * cos_p2 * cos_dl;
+                y.atan2(x).rem_euclid(TAU) / TAU * g.n_radials as f64
+            };
+            Some((fj, fk))
+        })
+    }
 }
 
 /// Calcule l'affaiblissement de base (dB) sur la grille, plus l'atténuation de l'antenne.
@@ -326,15 +365,11 @@ fn compute_nearest(
     assert!(n_rad * nk < OUTSIDE as usize);
 
     // 1) Point polaire (j·nk + k) associé à chaque pixel.
+    let polar_map = PolarMap::new(spec, g, n_steps);
     let mut keys = vec![OUTSIDE; w * h];
     keys.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
-        let lat = g.north - (r as f64 + 0.5) * g.dlat;
-        for (c, key) in row.iter_mut().enumerate() {
-            let p = LatLon {
-                lat,
-                lon: g.west + (c as f64 + 0.5) * g.dlon,
-            };
-            if let Some((fj, fk)) = polar_pos(spec.tx, p, spec.radius_m, step, n_steps, n_rad) {
+        for (key, pos) in row.iter_mut().zip(polar_map.row(r)) {
+            if let Some((fj, fk)) = pos {
                 let j = (fj.round() as usize) % n_rad;
                 // Les deux premiers pas (< 2 pas de l'émetteur) reprennent la valeur du pas 2.
                 let k = (fk.round() as usize).clamp(2, n_steps);
@@ -352,6 +387,7 @@ fn compute_nearest(
     }
 
     // 3) ITM uniquement aux points utilisés ; profil extrait jusqu'au dernier d'entre eux.
+    let trig = step_trig(step, n_steps);
     let radials: Vec<(Vec<f32>, u64, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
@@ -363,7 +399,7 @@ fn compute_nearest(
                 return (Vec::new(), 0, 0);
             };
             let brg = TAU * j as f64 / n_rad as f64;
-            let elev = radial_profile(tiles, spec.tx, brg, step, k_max);
+            let elev = radial_profile_with(tiles, spec.tx, brg, &trig[..=k_max]);
             let mut out = vec![f32::NAN; k_max + 1];
             let (calls, errors) = RadialItm::new(spec, &elev, step).losses(
                 (2..=k_max).filter(|&k| need[k]),
@@ -404,6 +440,7 @@ fn compute_bilinear(
     let (step, n_rad) = (g.step_m, g.n_radials);
 
     // 1) Calcul polaire : une radiale par tâche rayon.
+    let trig = step_trig(step, n_steps);
     let radials: Vec<(Vec<f32>, u64)> = (0..n_rad)
         .into_par_iter()
         .map(|j| {
@@ -411,7 +448,7 @@ fn compute_bilinear(
                 return (vec![f32::NAN; n_steps + 1], 0);
             }
             let brg = TAU * j as f64 / n_rad as f64;
-            let elev = radial_profile(tiles, spec.tx, brg, step, n_steps);
+            let elev = radial_profile_with(tiles, spec.tx, brg, &trig);
             let mut out = vec![f32::NAN; n_steps + 1];
             let (_, errors) = RadialItm::new(spec, &elev, step).losses(
                 2..=n_steps,
@@ -430,15 +467,11 @@ fn compute_bilinear(
 
     // 2) Rééchantillonnage sur grille lat/lon.
     let w = g.width;
+    let polar_map = PolarMap::new(spec, g, n_steps);
     let mut data = vec![f32::NAN; w * g.height];
     data.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
-        let lat = g.north - (r as f64 + 0.5) * g.dlat;
-        for (c, cell) in row.iter_mut().enumerate() {
-            let p = LatLon {
-                lat,
-                lon: g.west + (c as f64 + 0.5) * g.dlon,
-            };
-            let Some((fj, fk)) = polar_pos(spec.tx, p, spec.radius_m, step, n_steps, n_rad) else {
+        for (cell, pos) in row.iter_mut().zip(polar_map.row(r)) {
+            let Some((fj, fk)) = pos else {
                 continue;
             };
             let k0 = (fk.floor() as usize).min(n_steps);

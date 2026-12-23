@@ -159,7 +159,7 @@ curl -X POST localhost:8080/v1/coverage -H 'content-type: application/json' -o c
 | `radius_km` | *required* | ≤ `MAX_RADIUS_KM` |
 | `downsample` | `1` | 1 = native GLO-90 grid; 2, 4… (max 8) = one GLO-90 pixel out of N, for a quick preview |
 | `interp` | `nearest` | `nearest` = one ITM call per pixel, at the nearest (radial, step) point (fastest); `bilinear` = ITM at every step of every radial, then bilinear interpolation (smoother, ~1.7× more ITM calls) |
-| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = fast horizons only (same result as exact on the test maps, ~1.4× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between; `true` = `50`, as in Signal-Server (~4–5× faster, 99.7 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
+| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = Δh still computed at every point (within 0.0002 dB of exact on the test maps, ~1.6× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between; `true` = `50`, as in Signal-Server (~4–5× faster, 99.7 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
 | `rx_height_m` | `2` | |
 | `output` | `path_loss` | `path_loss` (dB), `rx_power` (dBm), `field_strength` (dBµV/m). The last two need `eirp_dbm` |
 | `format` | `png` | `png` (RGBA, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json` (limited to 1,000,000 pixels), `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers) |
