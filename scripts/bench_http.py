@@ -1,6 +1,6 @@
 # Compare le temps de réponse d'itm-api et de splat-API : carte de 100 km, mode rapide (N = 50).
 # Usage : python3 scripts/bench_http.py <url itm-api> <url splat-API>
-import http.client, json, sys, time, statistics as st
+import gzip, http.client, json, sys, time, statistics as st
 from urllib.parse import urlsplit
 if len(sys.argv)!=3: sys.exit("usage : bench_http.py <url itm-api> <url splat-API>")
 def conn(url):
@@ -10,9 +10,12 @@ def conn(url):
 I,S=map(conn,sys.argv[1:])
 LAT,LON=45.5646,5.9178
 def rq(c,m,p,b=None):
-    c.request(m,p,json.dumps(b) if b else None,{"content-type":"application/json"})
+    # Comme un navigateur : sans cet en-tête, le coût d'une éventuelle compression reste invisible.
+    h={"content-type":"application/json","accept-encoding":"gzip, deflate, br"}
+    c.request(m,p,json.dumps(b) if b else None,h)
     r=c.getresponse(); d=r.read()
     assert r.status<300,(p,r.status,d[:400])
+    if r.getheader("content-encoding")=="gzip" and r.getheader("content-type","").startswith("application/json"): d=gzip.decompress(d)
     return r,d
 def itm(fmt):
     b=dict(tx=dict(lat=LAT,lon=LON,height_m=30),rx_height_m=2,radius_km=100,frequency_mhz=145,
@@ -32,7 +35,7 @@ def splat():
     c=time.perf_counter()-t
     _,d=rq(S,"GET","/result/"+id)
     return time.perf_counter()-t,len(d),f"calcul termine a {c:.3f}s",s
-runs={"itm f32":lambda:itm("f32"),"itm png":lambda:itm("png"),"itm geotiff":lambda:itm("geotiff"),"splat":splat}
+runs={"itm i16":lambda:itm("i16"),"itm f32":lambda:itm("f32"),"itm png":lambda:itm("png"),"itm geotiff":lambda:itm("geotiff"),"splat":splat}
 res={k:[] for k in runs}
 for i in range(9):  # le tir 0 (chauffe) ne compte pas
     for k,f in runs.items():
