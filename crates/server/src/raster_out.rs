@@ -26,11 +26,12 @@ pub struct GeoRef {
 const ROWS_PER_STRIP: usize = 64;
 
 /// Compresse une bande : prédicteur flottant TIFF (octets regroupés par poids, du plus fort au
-/// plus faible, puis différences le long de la ligne) et Deflate.
-fn encode_strip(rows: &[f32], width: usize) -> std::io::Result<Vec<u8>> {
+/// plus faible, puis différences le long de la ligne) et Deflate. `nodata` remplace les NaN.
+fn encode_strip(rows: &[f32], width: usize, nodata: f32) -> std::io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; rows.len() * 4];
     for (row, out) in rows.chunks(width).zip(bytes.chunks_mut(width * 4)) {
         for (i, v) in row.iter().enumerate() {
+            let v = if v.is_nan() { nodata } else { *v };
             for (plane, b) in v.to_be_bytes().into_iter().enumerate() {
                 out[plane * width + i] = b;
             }
@@ -44,7 +45,8 @@ fn encode_strip(rows: &[f32], width: usize) -> std::io::Result<Vec<u8>> {
     Ok(strip)
 }
 
-/// Encode un raster float32 en GeoTIFF (compression Deflate) avec les GeoKeys EPSG:4326.
+/// Encode un raster float32 en GeoTIFF (compression Deflate) avec les GeoKeys EPSG:4326. Les
+/// NaN sont écrits comme `nodata`, s'il est donné.
 pub fn geotiff_f32(
     width: u32,
     height: u32,
@@ -60,7 +62,7 @@ pub fn geotiff_f32(
     );
     let strips = data
         .par_chunks(w * ROWS_PER_STRIP)
-        .map(|rows| encode_strip(rows, w))
+        .map(|rows| encode_strip(rows, w, nodata.unwrap_or(f32::NAN)))
         .collect::<std::io::Result<Vec<_>>>()?;
 
     let mut buf = Cursor::new(Vec::new());
@@ -121,11 +123,6 @@ pub fn geotiff_f32(
 }
 
 pub fn grid_geotiff(g: &Grid) -> Result<Vec<u8>> {
-    let data: Vec<f32> = g
-        .data
-        .iter()
-        .map(|v| if v.is_finite() { *v } else { NODATA })
-        .collect();
     let geo = GeoRef {
         west: g.west,
         north: g.north,
@@ -133,7 +130,38 @@ pub fn grid_geotiff(g: &Grid) -> Result<Vec<u8>> {
         dlat: g.dlat,
         pixel_is_point: false,
     };
-    geotiff_f32(g.width as u32, g.height as u32, &data, &geo, Some(NODATA))
+    geotiff_f32(g.width as u32, g.height as u32, &g.data, &geo, Some(NODATA))
+}
+
+/// Pas de donnée dans [`grid_i16`].
+pub const NODATA_I16: i16 = i16::MIN;
+
+/// Valeurs brutes en float32 little-endian, NaN = pas de donnée.
+pub fn grid_f32(g: &Grid) -> Vec<u8> {
+    to_bytes(&g.data, f32::to_le_bytes)
+}
+
+/// Valeurs brutes en centièmes, int16 little-endian ([`NODATA_I16`] = pas de donnée) : deux
+/// fois moins d'octets que [`grid_f32`], à 0,005 dB près.
+pub fn grid_i16(g: &Grid) -> Vec<u8> {
+    to_bytes(&g.data, |v| {
+        // La conversion sature : le minimum reste réservé à l'absence de donnée.
+        let q = ((v * 100.0).round() as i16).max(-i16::MAX);
+        (if v.is_nan() { NODATA_I16 } else { q }).to_le_bytes()
+    })
+}
+
+fn to_bytes<const N: usize>(data: &[f32], f: impl Fn(f32) -> [u8; N] + Sync) -> Vec<u8> {
+    const CHUNK: usize = 1 << 14;
+    let mut out = vec![0u8; data.len() * N];
+    out.par_chunks_mut(CHUNK * N)
+        .zip(data.par_chunks(CHUNK))
+        .for_each(|(out, data)| {
+            for (o, v) in out.chunks_exact_mut(N).zip(data) {
+                o.copy_from_slice(&f(*v));
+            }
+        });
+    out
 }
 
 /// Palette (de faible à fort signal).
@@ -163,32 +191,38 @@ fn ramp(t: f32) -> [u8; 3] {
     RAMP[RAMP.len() - 1].1
 }
 
-/// PNG RGBA : `strong`/`weak` = valeurs de la grandeur pour le haut et le bas de la palette.
-/// Les pixels plus faibles que `weak` (ou sans donnée) sont transparents.
+/// PNG à palette : `strong`/`weak` = valeurs de la grandeur pour le haut et le bas de l'échelle.
+/// Les pixels plus faibles que `weak` (ou sans donnée) sont transparents. 255 couleurs suffisent
+/// (0,3 dB par nuance sur 80 dB) et l'image a quatre fois moins d'octets à compresser qu'en RGBA.
 pub fn grid_png(g: &Grid, weak: f32, strong: f32, alpha: u8) -> Result<Vec<u8>> {
-    let mut rgba = Vec::with_capacity(g.width * g.height * 4);
-    let span = strong - weak;
-    for v in &g.data {
-        let t = if v.is_finite() && span != 0.0 {
-            (v - weak) / span
-        } else {
-            -1.0
-        };
-        if t < 0.0 {
-            rgba.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let c = ramp(t);
-            rgba.extend_from_slice(&[c[0], c[1], c[2], alpha]);
-        }
+    const TOP: f32 = 254.0;
+    // Indice 0 : transparent ; 1 à 255 : échelle de couleurs.
+    let mut palette = vec![0u8; 3];
+    let mut trns = vec![alpha; 256];
+    trns[0] = 0;
+    for i in 0..=TOP as u8 {
+        palette.extend_from_slice(&ramp(f32::from(i) / TOP));
     }
+    let scale = TOP / (strong - weak);
+    let pixels = to_bytes(&g.data, |v| {
+        let t = (v - weak) * scale;
+        // NaN : comparaison fausse, donc transparent.
+        [if t >= 0.0 {
+            1 + (t.min(TOP) + 0.5) as u8
+        } else {
+            0
+        }]
+    });
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, g.width as u32, g.height as u32);
-        enc.set_color(png::ColorType::Rgba);
+        enc.set_color(png::ColorType::Indexed);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(palette);
+        enc.set_trns(trns);
         enc.set_compression(png::Compression::Fast);
         let mut w = enc.write_header()?;
-        w.write_image_data(&rgba)?;
+        w.write_image_data(&pixels)?;
     }
     Ok(out)
 }
@@ -221,5 +255,60 @@ mod tests {
             tiff::decoder::DecodingResult::F32(v) => assert_eq!(v, data),
             _ => panic!("float32 attendu"),
         }
+    }
+
+    fn grid(data: Vec<f32>) -> Grid {
+        Grid {
+            width: data.len(),
+            height: 1,
+            west: 5.0,
+            north: 46.0,
+            dlon: 0.001,
+            dlat: 0.001,
+            data,
+        }
+    }
+
+    #[test]
+    fn png_palette() {
+        let g = grid(vec![f32::NAN, -130.0, -120.0, -80.0, -40.0, 10.0]);
+        let png = grid_png(&g, -120.0, -40.0, 200).unwrap();
+        let mut dec = png::Decoder::new(Cursor::new(png));
+        dec.set_transformations(png::Transformations::EXPAND);
+        let mut r = dec.read_info().unwrap();
+        let mut px = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut px).unwrap();
+        let rgba = |t: f32| {
+            let [r, g, b] = ramp(t);
+            [r, g, b, 200]
+        };
+        let want = [[0; 4], [0; 4], rgba(0.0), rgba(0.5), rgba(1.0), rgba(1.0)];
+        assert_eq!(px, want.concat());
+        // Échelle inversée (affaiblissement) : les valeurs au-dessus de `weak` sont masquées.
+        assert_ne!(png_first_alpha(&grid(vec![100.0])), 0);
+        assert_eq!(png_first_alpha(&grid(vec![181.0])), 0);
+    }
+
+    fn png_first_alpha(g: &Grid) -> u8 {
+        let png = grid_png(g, 180.0, 80.0, 255).unwrap();
+        let mut dec = png::Decoder::new(Cursor::new(png));
+        dec.set_transformations(png::Transformations::EXPAND);
+        let mut r = dec.read_info().unwrap();
+        let mut px = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut px).unwrap();
+        px[3]
+    }
+
+    #[test]
+    fn raw_formats() {
+        let g = grid(vec![f32::NAN, -87.654, 0.0, 1e6, -1e6]);
+        let i16s: Vec<i16> = grid_i16(&g)
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(i16s, [NODATA_I16, -8765, 0, i16::MAX, -i16::MAX]);
+        let f32s = grid_f32(&g);
+        assert_eq!(f32s.len(), 20);
+        assert_eq!(f32s[4..8], (-87.654f32).to_le_bytes());
     }
 }

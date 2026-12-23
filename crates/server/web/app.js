@@ -672,7 +672,7 @@
     const output = $('#cov-output').value, q = QUANTITIES[output];
     const body = {
       ...radioParams(), tx: { lat: site.lat, lon: site.lon, height_m: site.height_m }, rx_height_m: num($('#cov-rx-h')),
-      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, ...txParams(site), format: 'f32',
+      radius_km: num($('#cov-radius')), downsample: +$('#cov-ds').value, interp: $('#cov-interp').value, fast: +$('#cov-fast').value, output, ...txParams(site), format: 'i16',
     };
     // ITM sort de son domaine (horizon > 200 mrad) si une antenne est trop enfouie : 18 m au pas de 93 m.
     const maxBuried = 18 * body.downsample;
@@ -688,10 +688,17 @@
       const [west, south, east, north] = r.headers.get('x-bounds').split(',').map(Number);
       const W = +r.headers.get('x-width'), H = +r.headers.get('x-height');
       const stats = JSON.parse(r.headers.get('x-coverage-stats') || '{}');
-      const data = new Float32Array(await r.arrayBuffer());
-      if (data.length !== W * H) throw new Error('réponse incomplète');
+      // Centièmes ; −32768 : pas de donnée. Une boucle : Float32Array.from est 20 fois plus lent.
+      const raw = new Int16Array(await r.arrayBuffer());
+      if (raw.length !== W * H) throw new Error('réponse incomplète');
+      const data = new Float32Array(raw.length);
       let min = Infinity, max = -Infinity;
-      for (const v of data) if (v === v) { if (v < min) min = v; if (v > max) max = v; }
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i] === -32768) { data[i] = NaN; continue; }
+        const v = data[i] = raw[i] / 100;
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
       const ly = {
         id: uid(), name: `${site.name} · ${fmt(state.radio.frequency_mhz, 1)} MHz · ${body.radius_km} km${site.antenna && output !== 'path_loss' ? ` · ${site.antenna_model || 'antenne perso.'}${site.antenna.pattern === 'omni' ? '' : ` · az. ${fmt(site.antenna.azimuth_deg, 0)}°`}` : ''}${body.clutter_height_m ? ` · sursol ${body.clutter_height_m} m` : ''}${body.downsample > 1 ? ' · aperçu ×' + body.downsample : ''}`, site: site.name, color: site.color,
         req: body, quantity: output, unit: q.unit, bounds: { west, south, east, north }, width: W, height: H, data,
