@@ -67,8 +67,6 @@ acceptables dans les Alpes, ne le sont pas en plaine.
 
 ## À faire (non testé)
 
-- **N = 10 par défaut au lieu de 20** (mesuré, pas appliqué) : 10 % de temps en plus. En plaine à
-  868 MHz avec sursol, la part des pixels à plus de 3 dB passe de 1,5 % à 0,5 %.
 - **Horizons de `fast 1`** (`FastRadial::profile`) : en `f64` et point par point, ils pèsent
   environ 30 % de ce mode depuis que Δh est vectorisé.
 - **`fast 1` par défaut dans l'API** : environ 4 fois plus rapide que le mode exact, pour 0,004 dB
@@ -85,6 +83,7 @@ acceptables dans les Alpes, ne le sont pas en plaine.
 | `fast: 200` | 5 % de gain sur `fast 50`, écart moyen doublé (0,32 dB) |
 | Un pas sur 2 interpolé | −12 % de temps, 92,6 % des pixels à 3 dB près dans les Alpes, 87 % en Beauce (simulation) |
 | N'interpoler que là où les pixels voisins sont d'accord (à 3 dB près) | simulation : il reste 61 à 86 % des pixels à calculer, avant le surcoût des passes |
+| `fast: true` = 10 au lieu de 20 | 10 % de temps en plus ; à demander avec `fast: 10` pour la plaine à 868 MHz avec sursol, où les pixels à plus de 3 dB passent de 1,5 % à 0,5 % |
 | Tolérance de courbure de 10 % | 1 % de mieux que 2 % |
 | Ancres de Δh partagées sur 12 ou 16 radiales au lieu de 8 | −4 à −7 % de temps ; en plaine à 868 MHz avec sursol, ≤ 3 dB tombe de 98,5 % à 97,3 et 96,2 % |
 | Δh calculé sur moins de points (quantiles sur 16 ou 10 au plus) | −9 % au mieux ; même carte, ≤ 3 dB tombe à 97,9 et 95,4 % |
