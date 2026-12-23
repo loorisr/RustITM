@@ -45,6 +45,7 @@ Mesuré sur 4 cœurs virtuels d'un Xeon, avec `fast 20`. Carte par carte : voir
 | mimalloc au lieu de l'allocateur de musl (image Docker) | l'image rejoint les temps de glibc, alors qu'elle était environ 30 % plus lente |
 | Plus de gzip sur les cartes brutes | −1,1 s par carte de 100 km pour un navigateur |
 | Format `i16` pour l'interface | moitié moins d'octets que `f32` |
+| Δh vectorisé en `f32` (`delta_h.rs`) : rééchantillonnage, régression et quantiles | `fast 1` 2 à 2,4 fois plus rapide, −6 à −8 % pour `fast 20`, cartes inchangées |
 | PNG à palette (8 bits par pixel) au lieu de RGBA, conversions en parallèle | fichier près de 4 fois plus petit |
 
 L'interface propose maintenant le mode rapide par défaut. L'API reste en mode exact par défaut.
@@ -66,11 +67,12 @@ acceptables dans les Alpes, ne le sont pas en plaine.
 
 ## À faire (non testé)
 
-- **Δh en `fast 1` et en mode exact** : environ 0,9 µs par appel, soit à peu près 60 % du temps
-  de `fast 1`, et encore 11 % de `fast 20`. Vectoriser le rééchantillonnage et la sélection des
-  quantiles. C'est la plus grosse piste restante.
-- **`fast 1` par défaut** : ×1,6 à ×1,7 par rapport au mode exact, pour 0,008 dB d'écart au plus
-  sur les cartes testées. `fast: 0` resterait la référence.
+- **N = 10 par défaut au lieu de 20** (mesuré, pas appliqué) : 10 % de temps en plus. En plaine à
+  868 MHz avec sursol, la part des pixels à plus de 3 dB passe de 1,5 % à 0,5 %.
+- **Horizons de `fast 1`** (`FastRadial::profile`) : en `f64` et point par point, ils pèsent
+  environ 30 % de ce mode depuis que Δh est vectorisé.
+- **`fast 1` par défaut dans l'API** : environ 4 fois plus rapide que le mode exact, pour 0,004 dB
+  d'écart au plus hors des discontinuités d'ITM. `fast: 0` resterait la référence.
 - **Mesurer sur un vrai N100, dans l'image Docker** : mémoire, cache et bibliothèque C (musl)
   diffèrent.
 
