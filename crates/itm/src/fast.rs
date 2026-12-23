@@ -27,14 +27,17 @@ use crate::{
 };
 
 /// Pas des ancres de Δh par défaut, comme Signal-Server (`-fast` = `-fast 50`). Sur une carte
-/// de 100 km dans les Alpes : 5,2× plus rapide que le mode exact sur un thread, 99,73 % des
+/// de 100 km dans les Alpes : 11× plus rapide que le mode exact sur un thread, 99,71 % des
 /// pixels à 3 dB près. Voir `docs/FAST_MODE.md`.
 pub const FAST_DEFAULT_STRIDE: u32 = 50;
 
 /// Écart relatif de courbure (`1/2a`) au-delà duquel l'enveloppe convexe est reconstruite.
 /// Plus large en mode approché (Δh interpolé), où l'effet est négligeable devant celui de Δh.
 pub const QC_REBUILD_TOL: f64 = 1e-3;
-const QC_REBUILD_TOL_APPROX: f64 = 4e-3;
+const QC_REBUILD_TOL_APPROX: f64 = 2e-2;
+
+/// En mode approché, écart de hauteur moyenne (m) au-delà duquel Ns et γe sont recalculés.
+const H_SYS_TOL_M: f64 = 20.0;
 
 /// Évaluateur ITM rapide pour une radiale. Les appels à [`FastRadial::loss`] doivent se faire
 /// à `k` croissant (sinon les structures sont reconstruites, ce qui reste correct mais lent).
@@ -65,6 +68,8 @@ pub struct FastRadial<'a> {
     anchor_hint: DeltaHHint,
     /// Δh aux ancres (indice m → ancre m·stride), NaN = pas encore calculé
     anchors: Vec<f64>,
+    /// Dernière réfractivité calculée : (hauteur moyenne, γe, Ns)
+    refr: (f64, f64, f64),
 }
 
 impl<'a> FastRadial<'a> {
@@ -119,6 +124,7 @@ impl<'a> FastRadial<'a> {
             hint: DeltaHHint::default(),
             anchor_hint: DeltaHHint::default(),
             anchors: vec![f64::NAN; (n - 1) / stride + 2],
+            refr: (f64::NAN, 0.0, 0.0),
         })
     }
 
@@ -245,16 +251,21 @@ impl<'a> FastRadial<'a> {
             theta[0] = t;
             d_hzn[0] = self.d_tx[i];
         }
-        // Choix du point avec la distance approchée, puis angle et distance avec la distance
-        // accumulée exactement comme la référence : un écart d'arrondi changerait les indices
-        // tronqués des régressions.
+        // Choix du point avec la distance directe. `stride` = 1 : angle et distance recalculés
+        // avec la distance accumulée exactement comme la référence, car un écart d'arrondi change
+        // les indices tronqués des régressions. Mode approché : distance directe, bien moins
+        // coûteuse, et écart négligeable devant celui de Δh.
         let t_rx = |i: usize, dr: f64| -(z_rx - z[i]) / dr - dr / (2.0 * a_e);
         let m = climb(&self.hull, self.tangent[1].min(n - 1), |i| {
             t_rx(i, (np - i) as f64 * xi)
         });
         self.tangent[1] = m;
         let i = self.hull[m] as usize;
-        let dr = repeated_sub(d, xi, i);
+        let dr = if self.stride == 1 {
+            repeated_sub(d, xi, i)
+        } else {
+            (np - i) as f64 * xi
+        };
         let t = t_rx(i, dr);
         if t > theta[1] {
             theta[1] = t;
@@ -352,7 +363,13 @@ impl<'a> FastRadial<'a> {
         let p = self.p;
         let xi = self.xi;
         let h = [p.h_tx_m, p.h_rx_m];
-        let (gamma_e, n_s) = refractivity(p.n0, self.h_sys(np));
+        let h_sys = self.h_sys(np);
+        let reuse = self.stride > 1 && (h_sys - self.refr.0).abs() < H_SYS_TOL_M;
+        if !reuse {
+            let (gamma_e, n_s) = refractivity(p.n0, h_sys);
+            self.refr = (h_sys, gamma_e, n_s);
+        }
+        let (_, gamma_e, n_s) = self.refr;
         let a_e = 1.0 / gamma_e;
         let d = np as f64 * xi;
         let (theta, d_hzn) = self.horizons(np, a_e);

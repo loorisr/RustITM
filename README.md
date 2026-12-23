@@ -159,7 +159,7 @@ curl -X POST localhost:8080/v1/coverage -H 'content-type: application/json' -o c
 | `radius_km` | *required* | ≤ `MAX_RADIUS_KM` |
 | `downsample` | `1` | 1 = native GLO-90 grid; 2, 4… (max 8) = one GLO-90 pixel out of N, for a quick preview |
 | `interp` | `nearest` | `nearest` = one ITM call per pixel, at the nearest (radial, step) point (fastest); `bilinear` = ITM at every step of every radial, then bilinear interpolation (smoother, ~1.7× more ITM calls) |
-| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = Δh still computed at every point (within 0.0002 dB of exact on the test maps, ~1.6× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between; `true` = `50`, as in Signal-Server (~4–5× faster, 99.7 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
+| `fast` | off | ITM fast mode, approximate (like Signal-Server's `-fast N`): `false`/`0` = exact; `1` = Δh still computed at every point (within 0.01 dB of exact on the test maps, ~1.6× faster); `N` ≥ 2 = Δh recomputed every N steps and interpolated in between; `true` = `50`, as in Signal-Server (~7–11× faster, 99.7 % of pixels within 3 dB). See [docs/FAST_MODE.md](docs/FAST_MODE.md) |
 | `rx_height_m` | `2` | |
 | `output` | `path_loss` | `path_loss` (dB), `rx_power` (dBm), `field_strength` (dBµV/m). The last two need `eirp_dbm` |
 | `format` | `png` | `png` (RGBA, transparent below `color_weak`), `geotiff` (float32, EPSG:4326, nodata −9999), `json` (limited to 1,000,000 pixels), `f32` (raw little-endian float32, rows north to south, NaN = no data; dimensions in the `x-width`/`x-height` headers) |
@@ -179,7 +179,7 @@ Compared with a direct `/v1/p2p` call to the pixel centre (400 random pixels, Al
 
 **Measured performance** (20 threads, real GLO-90 tiles): at 45.5° N on the native grid, a 100 km radius gives a 3081 × 2161 px grid (5.2 M pixels in the disk). `nearest` makes 4.5 M ITM calls in 0.75 s; `bilinear` makes 7.8 M in 1.07 s (Intel Core Ultra 7 265K, 8 P + 12 E cores). On one thread: 12.2 s and 17.8 s, about 2.3–2.7 µs per ITM call. Along each radial, the terrain irregularity Δh is computed with a hint carried from one distance to the next (the 10 % / 90 % quantiles move little between neighbouring points); results are bit-identical to the reference algorithm. The work is parallelised per radial with rayon, so time scales roughly with the number of cores.
 
-With `fast: true` (N = 50) the same `nearest` map takes 0.16 s on 20 threads and 2.2 s on one thread (5.2× faster than exact), with 99.73 % of pixels within 3 dB of the exact result. This mode uses AVX2 when the CPU has it. See [docs/FAST_MODE.md](docs/FAST_MODE.md), including an older [comparison with Signal-Server](docs/FAST_MODE.md#comparison-with-signal-server).
+With `fast: true` (N = 50) the same `nearest` map takes 0.10 s on 20 threads and 1.05 s on one thread (11× faster than exact), with 99.71 % of pixels within 3 dB of the exact result. This mode uses AVX2 when the CPU has it. See [docs/FAST_MODE.md](docs/FAST_MODE.md), including an older [comparison with Signal-Server](docs/FAST_MODE.md#comparison-with-signal-server). Further speed-up ideas, with measurements: [docs/IDEES_PERF.md](docs/IDEES_PERF.md) (in French).
 
 ### Elevation
 
